@@ -100,7 +100,7 @@ st.markdown("""
 .hs-version {margin-left:auto;font-size:12px;color:#C2DCE5;}
 </style>
 """, unsafe_allow_html=True)
-st.markdown("""<div class="hs-header"><svg width="30" height="30" viewBox="0 0 40 40" fill="none" aria-hidden="true"><path d="M3 13 Q10 5 20 13 T37 13 M3 21 Q10 13 20 21 T37 21 M3 29 Q10 21 20 29 T37 29" stroke="#80D5E3" stroke-width="3" stroke-linecap="round"/></svg><div><div class="hs-title">WaterBench</div><div class="hs-sub">Water Resources Intelligence</div></div><div class="hs-version">V5.9.4 experimental</div></div>""", unsafe_allow_html=True)
+st.markdown("""<div class="hs-header"><svg width="30" height="30" viewBox="0 0 40 40" fill="none" aria-hidden="true"><path d="M3 13 Q10 5 20 13 T37 13 M3 21 Q10 13 20 21 T37 21 M3 29 Q10 21 20 29 T37 29" stroke="#80D5E3" stroke-width="3" stroke-linecap="round"/></svg><div><div class="hs-title">WaterBench</div><div class="hs-sub">Water Resources Intelligence</div></div><div class="hs-version">V5.9.5 experimental</div></div>""", unsafe_allow_html=True)
 with st.sidebar:
  st.header('Analysis settings')
  with st.expander('About WaterBench', expanded=False):
@@ -161,12 +161,18 @@ def live_status(activity, done=None, total=None, detail=''):
 
 map_slot=st.empty()
 
-def draw_map(lake, ids=(), lines=None, points=None, shores=None, estimates=None, references=None, rejected_lines=(), selected=(), map_suffix="", focus_id=None, unresolved=(), records=None):
+def draw_map(lake, ids=(), lines=None, points=None, shores=None, estimates=None, references=None, rejected_lines=(), selected=(), map_suffix="", focus_id=None, unresolved=(), records=None, actions=False):
  m=make_map()
  lake_key=lake.wkb_hex
  # Browser-side map navigation must not trigger a Streamlit rerun.
  w,s,e,n=lake.bounds
  m.fit_bounds([[s,w],[n,e]])
+ view=st.session_state.get("popup_map_view") if actions else None
+ if view:
+  m.location=view["center"]; m.options["zoom"]=view["zoom"]
+  # Remove initial fitBounds so the action retains the current viewport.
+  for child_key,child in list(m._children.items()):
+   if isinstance(child,folium.map.FitBounds): del m._children[child_key]
  folium.GeoJson(mapping(lake),name='Lake boundary',style_function=lambda f:{'color':'#3183bd','fillColor':'#91c8e7','fillOpacity':.28,'weight':2}).add_to(m)
  streams=folium.FeatureGroup(name='Screened shoreline candidates').add_to(m)
  inlets=folium.FeatureGroup(name='Lake inlet points').add_to(m)
@@ -192,12 +198,12 @@ def draw_map(lake, ids=(), lines=None, points=None, shores=None, estimates=None,
   style={'color':color,'weight':3,'dashArray':'7 5' if unknown else None}
   line=folium.GeoJson(mapping(lines[i]),style_function=lambda f,style=style:style).add_to(uncertain if unknown else streams if qualifies else below)
   marker=folium.CircleMarker([shore.y,shore.x],radius=5,color='orange' if qualifies else color,fill=True,fill_opacity=.8,tooltip=f'WS-{i}: {value}').add_to(uncertain if unknown else inlets if qualifies else below)
-  links.append(dict(line=line.get_name(),marker=marker.get_name(),info=info,style=style,id=i))
+  links.append(dict(line=line.get_name(),marker=marker.get_name(),info=info,style=style,id=i,shown=i in st.session_state.get('basins',{})))
   if qualifies:
    folium.Marker([shore.y,shore.x],icon=folium.DivIcon(html=f'<div style="white-space:nowrap;font-size:11px;color:#713f12;pointer-events:none">WS-{i}: {estimates[i]:.1f} km²</div>'),interactive=False).add_to(labels)
  for r in selected:
   i=r['id']; geom=st.session_state.basins[i][0]; q=Point(*st.session_state.snaps[i]) if i in st.session_state.snaps else points[i-1]
-  folium.GeoJson(geom,tooltip=f"WS-{i}: {r['area_km2']:.2f} km²",style_function=lambda f:{'color':'green','fillOpacity':.18}).add_to(polygons)
+  folium.GeoJson(geom,tooltip=f"WS-{i}: {r['area_km2']:.2f} km²",style_function=lambda f,flag=r.get('flagged',False):{'color':'#e58a16' if flag else 'green','fillOpacity':.18,'dashArray':'7 5' if flag else None}).add_to(polygons)
   folium.CircleMarker([q.y,q.x],radius=4,color='green',tooltip=f'OWIT WS-{i}').add_to(snaps)
   label=shape(geom).representative_point()
   folium.Marker([label.y,label.x],icon=folium.DivIcon(html=f'<div style="white-space:nowrap;font-size:12px;font-weight:bold;color:#14532d">WS-{i}: {r["area_km2"]:.2f} km²</div>')).add_to(wslabels)
@@ -207,29 +213,44 @@ def draw_map(lake, ids=(), lines=None, points=None, shores=None, estimates=None,
  # Register linked line/marker selection after all Leaflet layers are created.
  interaction=MacroElement()
  interaction._template=Template("""{% macro script(this, kwargs) %}
- (function(map, items, focus) {
+ (function(map, items, focus, actions) {
    let active=null;
    function select(item, point) {
      if(active) { active.line.setStyle(active.style); active.marker.setRadius(5); }
      active=item;
      item.line.setStyle({weight:7}); item.marker.setRadius(9);
-     L.popup({autoPan:false}).setLatLng(point || item.marker.getLatLng()).setContent(item.info).openOn(map);
+     const content=document.createElement('div');
+     content.innerHTML=item.info;
+     if(actions) {
+       const button=document.createElement('button');
+       button.type='button'; button.textContent=item.shown?'Hide watershed':'Delineate watershed';
+       button.style.cssText='display:block;margin-top:8px;padding:6px 10px;background:#087e91;color:white;border:0;border-radius:4px;cursor:pointer';
+       button.onclick=function(e){
+         e.stopPropagation(); button.disabled=true; button.textContent=item.shown?'Hiding…':'Delineating…';
+         const c=map.getCenter();
+         window.parent.postMessage({isStreamlitMessage:true,type:'streamlit:setComponentValue',dataType:'json',value:{wb_action:item.shown?'hide':'delineate',wb_id:item.id,wb_nonce:Date.now().toString()+Math.random().toString(),wb_view:{center:[c.lat,c.lng],zoom:map.getZoom()}}},'*');
+       };
+       content.appendChild(button);
+     }
+     L.popup({autoPan:false}).setLatLng(point || item.marker.getLatLng()).setContent(content).openOn(map);
    }
    items.forEach(function(item) {
      item.line.on('click',function(e){select(item,e.latlng);});
      item.marker.on('click',function(e){select(item,e.latlng);});
      if(item.id===focus) select(item);
    });
- })( {{this._parent.get_name()}}, [{{this.items}}], {{this.focus}} );
+ })( {{this._parent.get_name()}}, [{{this.items}}], {{this.focus}}, {{this.actions}} );
  {% endmacro %}""")
- interaction.items=','.join('{line:'+x['line']+',marker:'+x['marker']+',info:'+json.dumps(x['info'])+',style:'+json.dumps(x['style'])+',id:'+str(x['id'])+'}' for x in links)
+ interaction.items=','.join('{line:'+x['line']+',marker:'+x['marker']+',info:'+json.dumps(x['info'])+',style:'+json.dumps(x['style'])+',id:'+str(x['id'])+',shown:'+json.dumps(x['shown'])+'}' for x in links)
  interaction.focus=json.dumps(focus_id)
+ interaction.actions=json.dumps(actions)
  interaction.add_to(m)
  folium.LayerControl(collapsed=True).add_to(m)
  with map_slot.container():
-  st_folium(m,height=550,use_container_width=True,returned_objects=[],key='hydroscreen_map_'+hashlib.sha256(lake_key.encode()).hexdigest()+map_suffix)
+  event=st_folium(m,height=550,use_container_width=True,returned_objects=[],key='hydroscreen_map_'+hashlib.sha256(lake_key.encode()).hexdigest()+map_suffix)
   st.markdown("""<div style="display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;font-size:13px;padding:8px 4px"><strong>Map legend</strong><span><span style="color:#3183bd">■</span> Lake boundary</span><span><span style="color:#16803c">━</span> Screened tributary</span><span><span style="color:orange">●</span> Inlet</span><span><span style="color:#e58a16">┄</span> Unverified tributary</span><span><span style="color:#888888">━ ●</span> Below-threshold tributary / inlet</span><span><span style="color:green">■</span> Watershed / OWIT point</span></div>""",unsafe_allow_html=True)
   st.caption('Click the map to activate mouse-wheel zoom. Move the pointer outside the map to resume normal page scrolling. + / − buttons are always available.')
+ return event
 
 try:
  location_key=(lat,lon)
@@ -257,6 +278,8 @@ try:
  key=('ontario-v59',lake.wkb_hex,str(crs))
  if st.session_state.get('ontario_key')!=key:
   st.session_state.ontario_key=key
+  st.session_state.pop("popup_map_view",None)
+  st.session_state.pop("popup_nonce",None)
   st.session_state.candidates=None
   st.session_state.screened_owit={}
   st.session_state.errors={}
@@ -393,34 +416,39 @@ try:
  ids=sorted(i for i,r in cache.items() if r['area_km2']>=threshold and i not in unresolved)
  st.sidebar.markdown('**03 · Display watersheds**')
  chosen=st.sidebar.multiselect('Select screened watersheds',ids,format_func=lambda i:f'WS-{i}',key='v5choose_'+str(hash((key,tuple(ids)))))
+ def display_watershed(i):
+  try:
+   if 'geometry' not in cache.get(i,{}):
+    from owit import cached_delineate
+    with st.spinner(f'Delineating WS-{i}'):
+     g,snap=cached_delineate(points[i-1],f'WS-{i}')
+    snap_m=gpd.GeoSeries([snap],crs=4326).to_crs(crs).iloc[0]
+    shift=snap_m.distance(rows[i-1]['pour']); overlap=area(g.intersection(lake)); actual=area(g)
+    flags=[]
+    if overlap>0.05: flags.append('Lake overlap / possible outflow')
+    if shift>60: flags.append('Snap displacement >60 m')
+    if snap_m.distance(rows[i-1]['line'])>30: flags.append('Snap >30 m from OHN reach')
+    record=cache.setdefault(i,dict(id=i))
+    if record.get('source')=='OIH': record['oih_area_km2']=record['area_km2']
+    record.update(source='OWIT',area_km2=actual,lake_overlap_km2=overlap,snap_distance_m=shift,review='; '.join(flags) or 'Direction unverified',flagged=bool(flags),geometry=mapping(g),snap=(snap.x,snap.y))
+   errors.pop(i,None)
+   st.session_state.basins[i]=(cache[i]['geometry'],'OWIT');st.session_state.snaps[i]=cache[i]['snap']
+   if cache[i]['flagged']: st.session_state['popup_notice']=f'WS-{i}: delineated boundary requires review — {cache[i]["review"]}'
+  except Exception as exc:
+   st.session_state['popup_notice']=f'WS-{i}: delineation failed — {exc}'
  if st.sidebar.button('Display selected watersheds',disabled=not chosen,type='primary',use_container_width=True):
-  for i in chosen:
-   try:
-    if 'geometry' not in cache[i]:
-     from owit import cached_delineate
-     with st.spinner(f'Delineating WS-{i}'):
-      g,snap=cached_delineate(points[i-1],f'WS-{i}')
-     snap_m=gpd.GeoSeries([snap],crs=4326).to_crs(crs).iloc[0]
-     shift=snap_m.distance(rows[i-1]['pour']); overlap=area(g.intersection(lake)); actual=area(g)
-     flags=[]
-     if overlap>0.05: flags.append('Lake overlap / possible outflow')
-     if shift>60: flags.append('Snap displacement >60 m')
-     if snap_m.distance(rows[i-1]['line'])>30: flags.append('Snap >30 m from OHN reach')
-     cache[i].update(source='OWIT',oih_area_km2=cache[i]['area_km2'],area_km2=actual,lake_overlap_km2=overlap,snap_distance_m=shift,review='; '.join(flags) or 'Direction unverified',flagged=bool(flags),geometry=mapping(g),snap=(snap.x,snap.y))
-    if not cache[i]['flagged'] and cache[i]['area_km2']>=threshold:
-     st.session_state.basins[i]=(cache[i]['geometry'],'OWIT');st.session_state.snaps[i]=cache[i]['snap']
-    else: st.warning(f'WS-{i}: OWIT result flagged or below threshold; see technical notes.')
-   except Exception as exc: st.warning(f'WS-{i}: {exc}')
+  for i in chosen: display_watershed(i)
   estimates={i:r['area_km2'] for i,r in cache.items()}
   unresolved=unresolved_ids()
   ids=sorted(i for i,r in cache.items() if r['area_km2']>=threshold and i not in unresolved)
+ if st.session_state.get('popup_notice'): st.warning(st.session_state.pop('popup_notice'))
  completed=sorted(st.session_state.basins)
  if completed:
   remove_id=st.sidebar.selectbox('Remove watershed',completed,index=None,format_func=lambda i:f'WS-{i}')
   if st.sidebar.button('Remove watershed',disabled=remove_id is None):
    st.session_state.basins.pop(remove_id,None);st.session_state.snaps.pop(remove_id,None);st.rerun()
  def public(r): return {k:v for k,v in r.items() if k not in ('geometry','snap')}
- selected=[public(cache[i]) for i in ids if i in st.session_state.basins]
+ selected=[public(cache[i]) for i in sorted(st.session_state.basins) if i in cache]
  with st.expander('Tributary results and downloads'):
   c1,c2,c3=st.columns(3);c1.metric('Lake area',f'{lp.loc[idx].geometry.area/1e6:,.2f} km²');c2.metric('Screened candidates above threshold',len(ids));c3.metric('Minimum drainage area',f'{threshold:g} km²')
   inventory=[dict(**public(cache[i]),latitude=shores[i-1].y,longitude=shores[i-1].x) for i in ids]
@@ -431,7 +459,16 @@ try:
   st.download_button('Download candidate outlets CSV',pd.DataFrame(inventory).to_csv(index=False),'candidate_outlets.csv')
   for label,geoms,filename in [('Outlet points',dict(enumerate(shores,1)),'candidate_outlets.geojson'),('Streamlines',lines,'streamlines.geojson')]:
    st.download_button('Download '+label+' GeoJSON',json.dumps(dict(type='FeatureCollection',features=[dict(type='Feature',geometry=mapping(geoms[i]),properties=public(cache[i])) for i in ids])),filename)
- draw_map(lake,ids,lines,points,shores,estimates,selected=selected,focus_id=focus_id,map_suffix=f'_focus_{focus_id}',unresolved=unresolved,records=cache)
+ event=draw_map(lake,ids,lines,points,shores,estimates,selected=selected,focus_id=focus_id,map_suffix=f'_focus_{focus_id}',unresolved=unresolved,records=cache,actions=True)
+ if isinstance(event,dict) and event.get('wb_nonce') and event['wb_nonce']!=st.session_state.get('popup_nonce'):
+  st.session_state.popup_nonce=event['wb_nonce']
+  i=event.get('wb_id'); action=event.get('wb_action')
+  if type(i) is int and i in lines and action in ('hide','delineate'):
+   st.session_state.popup_map_view=event.get('wb_view')
+   if action=='hide':
+    st.session_state.basins.pop(i,None);st.session_state.snaps.pop(i,None)
+   else: display_watershed(i)
+   st.rerun()
  with st.expander('Watershed results and downloads'):
   st.metric('Displayed watersheds',len(selected));st.dataframe(pd.DataFrame(selected))
   if selected:
