@@ -100,7 +100,7 @@ st.markdown("""
 .hs-version {margin-left:auto;font-size:12px;color:#C2DCE5;}
 </style>
 """, unsafe_allow_html=True)
-st.markdown("""<div class="hs-header"><svg width="30" height="30" viewBox="0 0 40 40" fill="none" aria-hidden="true"><path d="M3 13 Q10 5 20 13 T37 13 M3 21 Q10 13 20 21 T37 21 M3 29 Q10 21 20 29 T37 29" stroke="#80D5E3" stroke-width="3" stroke-linecap="round"/></svg><div><div class="hs-title">WaterBench</div><div class="hs-sub">Water Resources Intelligence</div></div><div class="hs-version">V5.9.8 experimental</div></div>""", unsafe_allow_html=True)
+st.markdown("""<div class="hs-header"><svg width="30" height="30" viewBox="0 0 40 40" fill="none" aria-hidden="true"><path d="M3 13 Q10 5 20 13 T37 13 M3 21 Q10 13 20 21 T37 21 M3 29 Q10 21 20 29 T37 29" stroke="#80D5E3" stroke-width="3" stroke-linecap="round"/></svg><div><div class="hs-title">WaterBench</div><div class="hs-sub">Water Resources Intelligence</div></div><div class="hs-version">V5.9.9 experimental</div></div>""", unsafe_allow_html=True)
 with st.sidebar:
  st.header('Analysis settings')
  with st.expander('About WaterBench', expanded=False):
@@ -145,6 +145,7 @@ else:
  lat=st.sidebar.number_input('Latitude',value=48.1,format='%.6f');lon=st.sidebar.number_input('Longitude',value=-79.7,format='%.6f')
 
 progress_slot=st.empty()
+run_started=time.monotonic()
 # Browser animation and clock remain active during blocking network calls.
 def live_status(activity, done=None, total=None, detail=''):
  import html
@@ -476,6 +477,8 @@ try:
  st.sidebar.markdown('**03 · Display watersheds**')
  chosen=st.sidebar.multiselect('Select screened watersheds',ids,format_func=lambda i:f'WS-{i}',key='v5choose_'+str(hash((key,tuple(ids)))))
  def display_watershed(i):
+  global run_started
+  run_started=time.monotonic()
   try:
    if 'geometry' not in cache.get(i,{}):
     from owit import cached_delineate
