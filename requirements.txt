@@ -10,3 +10,4 @@ rasterio>=1.3
 numpy
 
 pyproj
+numba
