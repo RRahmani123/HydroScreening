@@ -1,208 +1,408 @@
 import streamlit as st
-st.set_page_config(page_title='HydroScreen V4.5',layout='wide')
+st.set_page_config(page_title='WaterBench | Water Resources Intelligence',page_icon='🌊',layout='wide',initial_sidebar_state='expanded')
 import streamlit as st, requests, geopandas as gpd, pandas as pd, folium
 from shapely.geometry import Point, mapping, shape
 from screening import outlets, basin, area, exterior_reaches, qualifying_ids
-import json, time
+import json, time, hashlib
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from streamlit_folium import st_folium
+from branca.element import MacroElement, Template
 URL='https://ws.lioservices.lrc.gov.on.ca/arcgis2/rest/services/LIO_OPEN_DATA/LIO_Open01/MapServer'
+def request_json(url, params, *, post=False, attempts=2):
+ last=None
+ for attempt in range(attempts):
+  try:
+   method=requests.post if post else requests.get
+   r=method(url, **({'data':params} if post else {'params':params}), timeout=(10,35), headers={'User-Agent':'WaterBench/5.8'})
+   r.raise_for_status(); j=r.json()
+   if isinstance(j,dict) and 'error' in j:
+    err=j['error']; last=RuntimeError(f"{url}: ArcGIS {err}")
+    if err.get('code') not in (429,500,502,503,504): raise ValueError(str(last))
+   else: return j
+  except requests.HTTPError as exc:
+   if exc.response is not None and exc.response.status_code not in (429,500,502,503,504): raise
+   last=exc
+  except (requests.Timeout, requests.ConnectionError) as exc: last=exc
+  if attempt+1<attempts: time.sleep(2**attempt)
+ raise RuntimeError(f'{url}: request failed after {attempts} attempts: {last}')
+
 @st.cache_data(ttl=3600)
 def get(url,params):
- r=requests.get(url,params=params,timeout=90,headers={"User-Agent":"HydroScreenLocal/3.0"});r.raise_for_status();j=r.json()
- if 'error' in j: raise RuntimeError(str(j['error']))
- return j
+ return request_json(url,params)
+
 @st.cache_data(ttl=3600)
-def query(i,bounds):
- import json
+def query(i,bounds,_progress=None):
  w,s,e,n=bounds
- p={'f':'geojson','where':'1=1','geometry':json.dumps({'xmin':w,'ymin':s,'xmax':e,'ymax':n,'spatialReference':{'wkid':4326}}),'geometryType':'esriGeometryEnvelope','inSR':4326,'outSR':4326,'outFields':'*','returnGeometry':'true','spatialRel':'esriSpatialRelIntersects'}
- ids=get(f'{URL}/{i}/query',{**p,'f':'json','returnIdsOnly':'true'}).get('objectIds') or []
- if len(ids)>20000: raise RuntimeError('Too many features; select a smaller lake.')
- features=[]
- for k in range(0,len(ids),200):
-  j=get(f'{URL}/{i}/query',{'f':'geojson','objectIds':','.join(map(str,ids[k:k+200])),'outFields':'*','outSR':4326,'returnGeometry':'true'})
-  if j.get('properties',{}).get('exceededTransferLimit'): raise RuntimeError('Incomplete service response')
-  features.extend(j['features'])
- return gpd.GeoDataFrame.from_features(features,crs=4326) if features else gpd.GeoDataFrame(geometry=[],crs=4326)
-st.title('HydroScreen V4.5 — Ontario edition')
-st.caption('Automatic watershed screening and delineation')
-basemap=st.selectbox('Basemap',['Canada Toporama','Street map','Satellite','OpenTopoMap','Esri Topographic'])
+ endpoint=f'{URL}/{i}/query'
+ label={25:'OHN lake boundaries',26:'OHN watercourses'}.get(i,f'OHN layer {i}')
+ p={'f':'json','where':'1=1','geometry':json.dumps({'xmin':w,'ymin':s,'xmax':e,'ymax':n,'spatialReference':{'wkid':4326}}),'geometryType':'esriGeometryEnvelope','inSR':4326,'spatialRel':'esriSpatialRelIntersects','returnIdsOnly':'true','returnGeometry':'false'}
+ try:
+  result=request_json(endpoint,p,post=True)
+  if 'objectIds' not in result: raise RuntimeError('Missing objectIds in service response')
+  ids=sorted(set(result['objectIds'] or []))
+  if len(ids)>20000: raise RuntimeError('Too many features; select a smaller lake.')
+  def fetch(batch):
+   try:
+    j=request_json(endpoint,{'f':'geojson','objectIds':','.join(map(str,batch)),'outFields':'*','outSR':4326,'returnGeometry':'true'},post=True)
+    if j.get('exceededTransferLimit') or (j.get('properties') or {}).get('exceededTransferLimit') or len(j.get('features',[]))!=len(batch): raise RuntimeError('Incomplete service response')
+    return j['features']
+   except RuntimeError:
+    if len(batch)<=10: raise
+    mid=len(batch)//2
+    return fetch(batch[:mid])+fetch(batch[mid:])
+  batches=[ids[k:k+100] for k in range(0,len(ids),100)]
+  if _progress: _progress(0,len(ids))
+  with ThreadPoolExecutor(max_workers=2) as pool:
+   futures={pool.submit(fetch,b):k for k,b in enumerate(batches)}
+   results={}; done=0
+   for future in as_completed(futures):
+    results[futures[future]]=future.result(); done+=len(results[futures[future]])
+    if _progress: _progress(done,len(ids))
+   features=[f for k in range(len(batches)) for f in results[k]]
+  return gpd.GeoDataFrame.from_features(features,crs=4326) if features else gpd.GeoDataFrame(geometry=[],crs=4326)
+ except Exception as exc:
+  raise RuntimeError(f'{label}: {exc}') from exc
+st.markdown("""
+<style>
+[data-testid="stMainBlockContainer"], .main .block-container {
+    padding-top: 4.5rem !important;
+    padding-left: 1.25rem !important;
+    padding-right: 1.25rem !important;
+    padding-bottom: 1rem !important;
+    max-width: 100% !important;
+}
+[data-testid="stMainBlockContainer"] h1, .main .block-container h1 {
+    font-size: 2rem !important;
+    line-height: 1.15 !important;
+    padding-top: 0 !important;
+    padding-bottom: 0 !important;
+    margin: 0 !important;
+}
+[data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] {
+    gap: 1rem !important;
+}
+[data-testid="stSidebarUserContent"] {
+    padding-top: 0.75rem !important;
+    padding-left: 0.75rem !important;
+    padding-right: 0.75rem !important;
+}
+[data-testid="stSidebar"] [data-testid="stVerticalBlock"] {
+    gap: 0.65rem !important;
+}
+[data-testid="stSidebar"] {background: #F0F5F7;}
+[data-testid="stSidebar"] h2 {font-size: 1.15rem; color:#123B50;}
+[data-testid="stBaseButton-primary"], button[kind="primary"] {background:#087E91 !important; border-color:#087E91 !important; color:white !important;}
+[data-testid="stBaseButton-primary"]:disabled, button[kind="primary"]:disabled {opacity:.45;}
+.hs-header {display:flex;align-items:center;gap:12px;background:#123B50;color:white;padding:8px 14px;border-radius:8px;position:relative;margin-bottom:8px;}
+.hs-header svg {flex-shrink:0;}
+.hs-title {font-size:22px;font-weight:700;line-height:1.1;}
+.hs-sub {font-size:12px;color:#C2DCE5;margin-top:4px;}
+.hs-version {margin-left:auto;font-size:12px;color:#C2DCE5;}
+</style>
+""", unsafe_allow_html=True)
+st.markdown("""<div class="hs-header"><svg width="30" height="30" viewBox="0 0 40 40" fill="none" aria-hidden="true"><path d="M3 13 Q10 5 20 13 T37 13 M3 21 Q10 13 20 21 T37 21 M3 29 Q10 21 20 29 T37 29" stroke="#80D5E3" stroke-width="3" stroke-linecap="round"/></svg><div><div class="hs-title">WaterBench</div><div class="hs-sub">Water Resources Intelligence</div></div><div class="hs-version">V5.9 experimental</div></div>""", unsafe_allow_html=True)
+with st.sidebar:
+ st.header('Analysis settings')
+ with st.expander('About WaterBench', expanded=False):
+  st.write('1. Find and confirm a lake. 2. Identify and screen all inflows automatically. 3. Review drainage areas. 4. Select watersheds to display. 5. Export results.')
+  st.caption('Sources: Ontario OHN, OIH and Ontario OWIT. Preliminary screening only; independently verify flow direction, pour points and watershed boundaries before engineering use.')
+ st.markdown('**01 · Locate lake**')
+basemap='Canada Toporama'  # Switch basemaps using the existing Leaflet layer control.
 def make_map():
- m=folium.Map(location=[lat,lon],tiles=None,control_scale=True)
+ m=folium.Map(location=[lat,lon],tiles=None,control_scale=True,scroll_wheel_zoom=False,zoom_control=True,double_click_zoom=True,touch_zoom=True,dragging=True)
  folium.TileLayer('OpenStreetMap',name='Street map',show=basemap=='Street map').add_to(m)
  folium.TileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',attr='Esri World Imagery',name='Satellite',show=basemap=='Satellite').add_to(m)
  folium.raster_layers.WmsTileLayer(url='https://maps.geogratis.gc.ca/wms/toporama_en',layers='WMS-Toporama',name='Canada Toporama',fmt='image/png',transparent=False,version='1.1.1',attr='Natural Resources Canada — Open Government Licence',overlay=False,show=basemap=='Canada Toporama').add_to(m)
  folium.TileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',attr='© OpenStreetMap contributors, SRTM | OpenTopoMap (CC-BY-SA)',name='OpenTopoMap',max_native_zoom=17,show=basemap=='OpenTopoMap').add_to(m)
  folium.TileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',attr='Esri and contributors',name='Esri Topographic',show=basemap=='Esri Topographic').add_to(m)
+ activation=MacroElement()
+ activation._template=Template("""{% macro script(this, kwargs) %}
+ (function(map) {
+   const container = map.getContainer();
+   map.scrollWheelZoom.disable();
+   container.addEventListener('click', function() { map.scrollWheelZoom.enable(); });
+   container.addEventListener('mouseleave', function() { map.scrollWheelZoom.disable(); });
+   document.addEventListener('pointerdown', function(event) {
+     if (!container.contains(event.target)) map.scrollWheelZoom.disable();
+   });
+   window.addEventListener('blur', function() { map.scrollWheelZoom.disable(); });
+ })( {{this._parent.get_name()}} );
+ {% endmacro %}""")
+ activation.add_to(m)
  return m
-name=st.text_input('Lake name','Red Lake, Ontario, Canada')
-mode=st.radio('Locate lake',['Name','Coordinates'])
+name=st.sidebar.text_input('Lake name','Red Lake, Ontario, Canada')
+mode=st.sidebar.radio('Locate lake',['Name','Coordinates'])
 if mode=='Name':
- if st.button('Find lake'):
+ if st.sidebar.button('Find lake',type='primary',use_container_width=True):
   try: st.session_state.ohn_hits=get('https://nominatim.openstreetmap.org/search',{'q':name,'format':'jsonv2','limit':8})
   except Exception as e: st.error(str(e))
  hits=st.session_state.get('ohn_hits',[])
- if not hits: st.stop()
- h=st.selectbox('Location',hits,format_func=lambda h:h['display_name']);lat,lon=float(h['lat']),float(h['lon'])
+ if not hits:
+  st.info('Start by searching for a lake in the analysis settings on the left.')
+  st.stop()
+ h=st.sidebar.selectbox('Location',hits,format_func=lambda h:h['display_name']);lat,lon=float(h['lat']),float(h['lon'])
 else:
- lat=st.number_input('Latitude',value=48.1,format='%.6f');lon=st.number_input('Longitude',value=-79.7,format='%.6f')
+ lat=st.sidebar.number_input('Latitude',value=48.1,format='%.6f');lon=st.sidebar.number_input('Longitude',value=-79.7,format='%.6f')
+
+progress_slot=st.empty()
+# Browser animation and clock remain active during blocking network calls.
+def live_status(activity, done=None, total=None, detail=''):
+ import html
+ import streamlit.components.v1 as components
+ elapsed=max(0,time.monotonic()-run_started)
+ with progress_slot.container():
+  components.html(f'''<div style="font:14px Arial;color:#123B50;background:#F0F5F7;padding:12px;border-radius:8px"><style>@keyframes spin{{to{{transform:rotate(360deg)}}}} .wheel{{display:inline-block;width:14px;height:14px;border:3px solid #c2dce5;border-top-color:#087e91;border-radius:50%;animation:spin .8s linear infinite;vertical-align:middle}}</style><span class="wheel"></span> <b>Running — {html.escape(activity)}</b><span style="float:right" id="clock"></span><div style="margin-top:8px">{html.escape(detail)}</div><script>const start=performance.now()-{elapsed*1000:.0f};function tick(){{const n=Math.floor((performance.now()-start)/1000);document.getElementById('clock').textContent='Elapsed '+Math.floor(n/60)+':'+String(n%60).padStart(2,'0');}}tick();setInterval(tick,1000);</script></div>''',height=82)
+  if total is not None and total>0:
+   st.markdown(f'**{done/total:.1%}** — {done:,} of {total:,} checked')
+   st.progress(done/total)
+  else:
+   st.markdown('Processing — waiting for measurable work units.')
+   st.markdown('<div style="height:8px;background:#DFE8EB;border-radius:8px;overflow:hidden"><style>@keyframes wbmove{from{transform:translateX(-100%)}to{transform:translateX(400%)}}</style><div style="height:100%;width:25%;background:#087E91;animation:wbmove 1.5s linear infinite;border-radius:8px"></div></div>',unsafe_allow_html=True)
+
+map_slot=st.empty()
+
+def draw_map(lake, ids=(), lines=None, points=None, shores=None, estimates=None, references=None, rejected_lines=(), selected=(), map_suffix="", focus_id=None):
+ m=make_map()
+ lake_key=lake.wkb_hex
+ # Browser-side map navigation must not trigger a Streamlit rerun.
+ w,s,e,n=lake.bounds
+ m.fit_bounds([[s,w],[n,e]])
+ folium.GeoJson(mapping(lake),name='Lake boundary',style_function=lambda f:{'color':'#3183bd','fillColor':'#91c8e7','fillOpacity':.28,'weight':2}).add_to(m)
+ streams=folium.FeatureGroup(name='Screened shoreline candidates').add_to(m)
+ inlets=folium.FeatureGroup(name='Lake inlet points').add_to(m)
+ labels=folium.FeatureGroup(name='Screening drainage area labels').add_to(m)
+ polygons=folium.FeatureGroup(name='Watershed boundaries').add_to(m)
+ snaps=folium.FeatureGroup(name='OWIT pour points').add_to(m)
+ wslabels=folium.FeatureGroup(name='Watershed labels').add_to(m)
+ for i in ids:
+  if i not in estimates: continue
+  shore=shores[i-1]
+  info=f'WS-{i}: {estimates[i]:.2f} km²'
+  folium.GeoJson(mapping(lines[i]),style_function=lambda f,active=i==focus_id:{'color':'#16803c','weight':6 if active else 3},popup=folium.Popup(info)).add_to(streams)
+  folium.CircleMarker([shore.y,shore.x],radius=5,color='orange',tooltip=info,popup=folium.Popup(info)).add_to(inlets)
+  folium.Marker([shore.y,shore.x],icon=folium.DivIcon(html=f'<div style="white-space:nowrap;font-size:11px;color:#713f12">WS-{i}: {estimates[i]:.1f} km²</div>')).add_to(labels)
+ for r in selected:
+  i=r['id']; geom=st.session_state.basins[i][0]; q=Point(*st.session_state.snaps[i]) if i in st.session_state.snaps else points[i-1]
+  folium.GeoJson(geom,tooltip=f"WS-{i}: {r['area_km2']:.2f} km²",style_function=lambda f:{'color':'green','fillOpacity':.18}).add_to(polygons)
+  folium.CircleMarker([q.y,q.x],radius=4,color='green',tooltip=f'OWIT WS-{i}').add_to(snaps)
+  label=shape(geom).representative_point()
+  folium.Marker([label.y,label.x],icon=folium.DivIcon(html=f'<div style="white-space:nowrap;font-size:12px;font-weight:bold;color:#14532d">WS-{i}: {r["area_km2"]:.2f} km²</div>')).add_to(wslabels)
+ if shores:
+  pending=folium.FeatureGroup(name='All potential OHN inflows',show=True).add_to(m)
+  for i,p in enumerate(shores,1):
+   folium.CircleMarker([p.y,p.x],radius=3,color='#777777',tooltip=f'WS-{i}').add_to(pending)
+ if focus_id in ids:
+  p=shores[focus_id-1]
+  m.fit_bounds([[p.y,p.x],[p.y,p.x]],max_zoom=14)
+  folium.CircleMarker([p.y,p.x],radius=11,color='orange',weight=3,fill=False,popup=folium.Popup(f'WS-{focus_id}: {estimates[focus_id]:.2f} km²',show=True)).add_to(m)
+ folium.LayerControl(collapsed=True).add_to(m)
+ with map_slot.container():
+  st_folium(m,height=550,use_container_width=True,returned_objects=[],key='hydroscreen_map_'+hashlib.sha256(lake_key.encode()).hexdigest()+map_suffix)
+  st.markdown("""<div style="display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;font-size:13px;padding:8px 4px"><strong>Map legend</strong><span><span style="color:#3183bd">■</span> Lake boundary</span><span><span style="color:#16803c">━</span> Tributary</span><span><span style="color:orange">●</span> Candidate inlet</span><span><span style="color:green">■</span> Watershed / OWIT point</span></div>""",unsafe_allow_html=True)
+  st.caption('Click the map to activate mouse-wheel zoom. Move the pointer outside the map to resume normal page scrolling. + / − buttons are always available.')
 
 try:
- lakes=query(25,(lon-.05,lat-.05,lon+.05,lat+.05))
- if lakes.empty: st.warning('No OHN waterbody found. Try Global mode.');st.stop()
- crs=lakes.estimate_utm_crs();p=gpd.GeoSeries([Point(lon,lat)],crs=4326).to_crs(crs).iloc[0];lp=lakes.to_crs(crs);order=lp.distance(p).sort_values().head(15).index
- idx=st.selectbox('Confirm lake polygon',list(order),format_func=lambda i:f'Polygon {i} | {lp.loc[i].geometry.area/1e6:.2f} km²');lake=lakes.loc[idx].geometry
+ location_key=(lat,lon)
+ if st.session_state.get('lake_location_key')!=location_key:
+  lakes=query(25,(lon-.05,lat-.05,lon+.05,lat+.05))
+  if lakes.empty: st.warning('No OHN waterbody found. Try another lake location.');st.stop()
+  crs=lakes.estimate_utm_crs();p=gpd.GeoSeries([Point(lon,lat)],crs=4326).to_crs(crs).iloc[0];lp=lakes.to_crs(crs);order=sorted(lp.index,key=lambda i:(not lp.loc[i].geometry.covers(p),lp.loc[i].geometry.distance(p),-lp.loc[i].geometry.area))[:15]
+  st.session_state.lake_location_data=(lakes,crs,lp,order)
+  st.session_state.lake_location_key=location_key
+ lakes,crs,lp,order=st.session_state.lake_location_data
+ def lake_label(i):
+  row=lakes.loc[i]
+  fields={str(k).upper():k for k in row.index}
+  name_value=None
+  for field in ('OFFICIAL_NAME','WATERBODY_NAME','WATER_BODY_NAME','GEOGRAPHIC_NAME','GEOG_NAME','GN_NAME','NAME_EN','NAME'):
+   if field in fields:
+    value=row[fields[field]]
+    if isinstance(value,str) and value.strip() and value.strip().lower() not in ('unknown','unnamed','null','none','n/a'):
+     name_value=value.strip();break
+  return f'{name_value or "Unnamed waterbody"} — {lp.loc[i].geometry.area/1e6:,.2f} km²'
+ idx=st.sidebar.selectbox('Select lake boundary',list(order),format_func=lake_label,key='lake_boundary_'+str(location_key));lake=lakes.loc[idx].geometry
  w,s,e,n=lake.bounds
- if st.button("Identify tributaries and outlets"):
-  st.session_state.screen_lake=lake.wkb_hex
- if st.session_state.get("screen_lake")!=lake.wkb_hex:
-  st.info("Confirm the lake and identify tributaries to begin screening.");st.stop()
- threshold=st.number_input("Minimum upstream drainage area (km²)",min_value=0.,value=20.,step=1.,format="%.2f",key="ohn_area_threshold")
- st.subheader("Tributary and watershed analysis")
- from network import river_dataset, nearby_rivers, match_ohn
- with st.spinner('Loading HydroRIVERS network (first use downloads regional data)'):
-  candidates=nearby_rivers(river_dataset(),(w-.03,s-.03,e+.03,n+.03)).to_crs(crs)
- poly=lp.loc[idx].geometry
- ohn=query(26,(w-.03,s-.03,e+.03,n+.03)).to_crs(crs)
- if ohn.empty: st.warning("No OHN watercourses returned; screening stopped rather than using unverified reference lines.");st.stop()
- screened,unmatched=match_ohn(ohn,candidates,poly)
- st.caption(f"{len(unmatched)} unmatched HydroRIVERS inlet candidates excluded. Matching is preliminary; verify direction and connectivity.")
- pts=[(r['shore'],r['pour']) for r in screened]
- estimates={i:r['area'] for i,r in enumerate(screened,1)}
- reaches={i:r['reach'] for i,r in enumerate(screened,1)}
- lines={i:gpd.GeoSeries([r['line']],crs=crs).to_crs(4326).iloc[0] for i,r in enumerate(screened,1)}
- st.caption('OHN watercourses define displayed geometry and inlet locations. HydroRIVERS supplies estimated upstream area via conservative spatial matching; OHN flow direction is not independently verified.')
- key=(lake.wkb_hex,tuple((q.wkb_hex,reaches[i]) for i,(_,q) in enumerate(pts,1)))
- if st.session_state.get('basin_key')!=key:
-  st.session_state.basin_key=key;st.session_state.basins={};st.session_state.errors={};st.session_state.snaps={}
- points=[gpd.GeoSeries([q],crs=crs).to_crs(4326).iloc[0] for _,q in pts]
- ids=[i for i in estimates if estimates[i]>=threshold]
- st.write(f'{len(ids)} qualifying outlets of {len(points)} network candidates.')
- screening_tab, delineation_tab=st.tabs(['Tributary screening','Watershed delineation'])
- chosen=st.session_state.get('choose_'+str(hash((key,threshold))),ids)
- with screening_tab:
-  with st.expander('Candidate outlet inventory and map', expanded=True):
-   inventory=[]; outlet_features=[]
-   preview=make_map();preview.fit_bounds([[s,w],[n,e]])
-   folium.GeoJson(mapping(lake),name='Lake',style_function=lambda f:{'color':'#3183bd','fillColor':'#91c8e7','fillOpacity':.65}).add_to(preview)
-   streams=folium.FeatureGroup(name='Qualifying tributaries').add_to(preview)
-   inlets=folium.FeatureGroup(name='Lake inlet points').add_to(preview)
-   labels=folium.FeatureGroup(name='Area labels').add_to(preview)
-   for i in ids:
-    q=points[i-1]
-    folium.GeoJson(mapping(lines[i]),style_function=lambda f:{'color':'#16803c','weight':3}).add_to(streams)
-    shore=gpd.GeoSeries([pts[i-1][0]],crs=crs).to_crs(4326).iloc[0]
-    status='Delineated' if i in st.session_state.basins else 'Failed' if i in st.session_state.errors else 'Pending'
-    row=dict(outlet_id=f'WS-{i}',estimated_area_km2=estimates[i],hydrorivers_id=reaches[i],match_distance_m=screened[i-1]['match_distance_m'],latitude=shore.y,longitude=shore.x,pour_latitude=q.y,pour_longitude=q.x,offset_m=pts[i-1][0].distance(pts[i-1][1]),status=status,selected=i in chosen,crs='EPSG:4326')
-    inventory.append(row);outlet_features.append(dict(type='Feature',geometry=mapping(shore),properties=row))
-    folium.CircleMarker([shore.y,shore.x],radius=5,color='orange' if i in chosen else 'gray',tooltip=f'WS-{i}: {estimates[i]:.2f} km²').add_to(inlets)
-    folium.Marker([shore.y,shore.x],icon=folium.DivIcon(html=f'<div style="white-space:nowrap;font-size:11px;color:#713f12">WS-{i}: {estimates[i]:.1f} km²</div>')).add_to(labels)
-   if ids:
-    from shapely.ops import unary_union
-    x1,y1,x2,y2=unary_union([lake]+[lines[i] for i in ids]).bounds
-    preview.fit_bounds([[y1,x1],[y2,x2]])
-   st.caption('Only qualifying network outlets are shown. Coordinates are WGS84; drainage areas are reach-scale estimates.')
-   if inventory:
-    st.dataframe(pd.DataFrame(inventory),hide_index=True)
-    st.download_button('Download candidate outlets CSV',pd.DataFrame(inventory).to_csv(index=False),'candidate_outlets.csv',mime='text/csv')
-    st.download_button('Download candidate outlets GeoJSON',json.dumps(dict(type='FeatureCollection',features=outlet_features)),'candidate_outlets.geojson',mime='application/geo+json')
-   st.download_button("Download qualifying streamlines GeoJSON",json.dumps(dict(type="FeatureCollection",features=[dict(type="Feature",geometry=mapping(lines[i]),properties=dict(id=i,estimated_area_km2=estimates[i])) for i in ids])),"streamlines.geojson")
-   ref_layer=folium.FeatureGroup(name='HydroRIVERS reference',show=False).add_to(preview)
-   rejected=folium.FeatureGroup(name='Unmatched reference reaches',show=False).add_to(preview)
-   for i in ids:
-    g=gpd.GeoSeries([screened[i-1]['reference']],crs=crs).to_crs(4326).iloc[0]
-    folium.GeoJson(mapping(g),style_function=lambda f:{'color':'purple','dashArray':'6 4'}).add_to(ref_layer)
-   for r in unmatched:
-    g=gpd.GeoSeries([r['line']],crs=crs).to_crs(4326).iloc[0]
-    folium.GeoJson(mapping(g),style_function=lambda f:{'color':'red','dashArray':'5 4'}).add_to(rejected)
-   folium.LayerControl().add_to(preview)
-   st_folium(preview,height=750,use_container_width=True,returned_objects=[],key='outlet_preview_'+str(hash((key,threshold,basemap,tuple(chosen)))))
- with delineation_tab:
-  chosen=st.multiselect('Select tributaries to delineate',ids,default=ids,key='choose_'+str(hash((key,threshold))))
-  st.subheader('3. Watershed delineation')
-  engine=st.radio('Delineation engine',['OWIT (Ontario online service)','Ontario Integrated Hydrology (local GeoTIFF)','Global Watersheds'])
-  raster_path=st.text_input('OIH Enhanced Flow Direction GeoTIFF path',value='data/oih/efdir.tif') if engine.startswith('Ontario') else ''
-  tolerance=st.number_input('OIH snapping tolerance (m)',min_value=30,max_value=300,value=90) if engine.startswith('Ontario') else 90
-  if engine.startswith('OWIT'):
-   if st.button('Test OWIT connection'):
-    try:
-     from owit import metadata
-     info=metadata();st.success('OWIT metadata accessible: '+str(info.get('executionType')))
-    except Exception as ex: st.error(str(ex))
-  st.caption('OWIT is experimental and needs no local raster. OIH pilot requires a regional ESRI D8 GeoTIFF on the server. Screening still uses OHN and HydroRIVERS. Global is an explicit alternative.')
-  from pathlib import Path
-  raster_stamp=Path(raster_path).stat().st_mtime_ns if raster_path and Path(raster_path).is_file() else None
-  engine_key=(engine,raster_path,raster_stamp,tolerance)
-  if st.session_state.get('engine_key')!=engine_key:
-   st.session_state.engine_key=engine_key;st.session_state.basins={};st.session_state.errors={};st.session_state.snaps={}
-  if raster_path and raster_stamp is None: st.warning('OIH raster not found on server. See README for preparation; or choose Global Watersheds.')
-  if st.button('Delineate selected candidates',disabled=not chosen or (bool(raster_path) and raster_stamp is None)):
-   bar=st.progress(0.,text="Starting delineation")
-   for k,i in enumerate(chosen):
-    if i not in st.session_state.basins:
-     q=points[i-1]
+ st.sidebar.markdown('**02 · Screen tributaries**')
+ threshold=st.sidebar.number_input('Minimum upstream drainage area (km²)',min_value=0.,value=20.,step=1.,format='%.2f',key='ohn_area_threshold')
+ key=('ontario-v59',lake.wkb_hex,str(crs))
+ if st.session_state.get('ontario_key')!=key:
+  st.session_state.ontario_key=key
+  st.session_state.candidates=None
+  st.session_state.screened_owit={}
+  st.session_state.errors={}
+  st.session_state.basins={}
+  st.session_state.snaps={}
+  st.session_state.timings={}
+  st.session_state.hybrid_loaded=False
+ run_all=st.sidebar.button('Identify and Screen Tributaries',type='primary',use_container_width=True)
+ if run_all:
+  run_started=time.monotonic()
+  live_status('Retrieving Ontario watercourses')
+  draw_map(lake)
+ if run_all and st.session_state.candidates is None:
+  try:
+   from network import shoreline_candidates
+   start=time.perf_counter()
+   with st.spinner('Retrieving Ontario watercourses'):
+    ohn=query(26,(w-.03,s-.03,e+.03,n+.03),_progress=lambda done,total: live_status("Downloading OHN watercourses",done,total)).to_crs(crs)
+   st.session_state.timings['OHN retrieval']=time.perf_counter()-start
+   start=time.perf_counter()
+   live_status('Identifying OHN shoreline tributaries')
+   def shoreline_progress(done,total,found):
+    live_status('Identifying OHN shoreline tributaries',done,total,f'{done:,} of {total:,} watercourse features checked · {found:,} inflows identified')
+   rows=shoreline_candidates(ohn,lp.loc[idx].geometry,progress=shoreline_progress)
+   st.session_state.candidates=rows
+   st.session_state.screened_owit={};st.session_state.errors={};st.session_state.basins={};st.session_state.snaps={}
+   st.session_state.timings['Shoreline connections']=time.perf_counter()-start
+  except Exception as exc: st.error(f'Candidate retrieval failed: {exc}')
+ rows=st.session_state.candidates
+ if rows is None:
+  progress_slot.empty();draw_map(lake);st.stop()
+ points=list(gpd.GeoSeries([r['pour'] for r in rows],crs=crs).to_crs(4326))
+ shores=list(gpd.GeoSeries([r['shore'] for r in rows],crs=crs).to_crs(4326))
+ lines=dict(enumerate(gpd.GeoSeries([r['line'] for r in rows],crs=crs).to_crs(4326),1))
+ cache=st.session_state.screened_owit
+ errors=st.session_state.errors
+ if run_all and not st.session_state.hybrid_loaded:
+  try:
+   from oih import LiveOIH
+   from pathlib import Path
+   start=time.perf_counter()
+   live_status('Loading OIH rasters')
+   engine=LiveOIH(Path(__file__).parent/'oih_data')
+   try:
+    for i,row in enumerate(rows,1):
+     live_status('Live OIH upstream tracing',i-1,len(rows),f'Processing WS-{i}')
+     if i in cache: continue
      try:
-      if engine.startswith('OWIT'):
-       from owit import delineate
-       g,snap=delineate(q,f'WS-{i}');st.session_state.snaps[i]=(snap.x,snap.y)
-      elif engine.startswith('Ontario'):
-       from oih import delineate
-       g,snap=delineate(raster_path,q,lake,lines[i],tolerance);st.session_state.snaps[i]=(snap.x,snap.y)
-      else:
-       payload=get('https://mghydro.com/app/watershed_api',{'lat':q.y,'lng':q.x,'precision':'high'});g=basin(payload)
-      st.session_state.basins[i]=(mapping(g),engine);st.session_state.errors.pop(i,None)
-     except Exception as ex:
-      st.session_state.errors[i]=str(ex)
-      if '429' in str(ex): st.warning('Rate limited; stopped batch. Try later.');break
-     if engine=='Global Watersheds': time.sleep(5)
-    bar.progress((k+1)/len(chosen),text=f"Processed {k+1} of {len(chosen)} outlets")
-   st.rerun()
-  st.subheader('4. Watershed results')
-  records=[]
-  for i,(geom,source) in st.session_state.basins.items():
-   if i not in ids: continue
-   g=shape(geom);a=area(g);overlap=area(g.intersection(lake));q=Point(*st.session_state.snaps[i]) if i in st.session_state.snaps else points[i-1]
-   records.append(dict(id=i,estimated_area_km2=estimates[i],area_km2=a,lake_overlap_km2=overlap,source=source,latitude=q.y,longitude=q.x,review='; '.join(([ 'Possible outflow or lake overlap'] if overlap>0.05 else [])+(['Final area below screening threshold'] if a<threshold else [])+['Direction and snap unverified'])))
-  eligible=[r['id'] for r in records] # threshold applied to network estimates before delineation
-  st.caption(f'Area threshold: ≥ {threshold:g} km² | Final area below screening threshold: {sum(r["area_km2"]<threshold for r in records)} | Delineated: {len(records)}')
-  if not records:
-   for i,err in st.session_state.errors.items():
-    if i in ids: st.warning(f'WS-{i}: {err}')
-   st.info('Watershed boundaries will appear here after successful delineation.')
-  st.caption('All successfully delineated, pre-screened basins are displayed by default. Lake overlap and final areas below the screening threshold require review; exclude manually if needed.')
-  exclusion_key='excluded_'+lake.wkb_hex[:32]+str(hash(key))
-  previous=st.session_state.get(exclusion_key,[])
-  st.session_state[exclusion_key]=[i for i in previous if i in eligible]
-  excluded=st.multiselect('Manually exclude qualifying watersheds',eligible,key=exclusion_key)
-  selected=[r for r in records if r['id'] in eligible and r['id'] not in excluded]
-  st.metric('Qualifying candidate watersheds',len(selected));st.caption(f'{len(records)} of {len(points)} candidates delineated. No total area reported because polygons may overlap.')
-  for i,err in st.session_state.errors.items():
-   if i in ids: st.warning(f'Candidate {i}: {err}')
-  if selected: st.dataframe(pd.DataFrame(selected))
-  elif records: st.info("No watersheds meet the current selection criteria.")
-  features=[{'type':'Feature','geometry':st.session_state.basins[r['id']][0],'properties':r} for r in selected]
+      value=engine.estimate(row,crs,lp.loc[idx].geometry)
+      cache[i]=dict(id=i,source='OIH',area_km2=value,flagged=False,review='Experimental raster snap; verify with OWIT')
+     except ValueError: pass
+   finally: engine.close()
+   st.session_state.hybrid_loaded=True
+   st.session_state.timings['OIH tracing']=time.perf_counter()-start
+  except Exception as exc: st.warning(f'OIH unavailable; using OWIT fallback: {exc}')
+ # Verify near-threshold estimates, including on threshold changes when screening is requested.
+ pending=[i for i in lines if i not in cache or (cache[i].get('source')=='OIH' and threshold>0 and .75*threshold<=cache[i]['area_km2']<=1.25*threshold)]
+ st.sidebar.caption(f'{len(cache)} of {len(rows)} connections screened; {len(errors)} failed.')
+ if run_all and pending:
+  from owit import delineate, metadata
+  try:
+   from owit import cached_delineate
+  except ImportError:
+   cached_delineate = delineate
+   st.warning("Older OWIT adapter loaded; disk caching disabled. Replace owit.py and reboot the app to restore caching.")
+  # Metadata is loaded by the adapter on demand.
+  batch=pending
+  # Render the lake and candidate points before blocking on remote jobs.
+  preview_estimates={i:r['area_km2'] for i,r in cache.items()}
+  preview_ids=[i for i,r in cache.items() if r['area_km2']>=threshold and not r['flagged']]
+  draw_map(lake,preview_ids,lines,points,shores,preview_estimates,map_suffix="_preview")
+  verified=set(lines)-set(batch)
+  active=[]
+  def update_progress(processed):
+   live_status('OWIT verification',len(verified),len(rows),f'{len(batch)-processed} attempts remaining · {len(errors)} failed · Active batch: '+', '.join(f'WS-{i}' for i in active))
+  update_progress(0)
+  def work(i):
+   start=time.perf_counter()
+   try: return i,cached_delineate(points[i-1],f'WS-{i}'),None,time.perf_counter()-start
+   except Exception as exc: return i,None,str(exc),time.perf_counter()-start
+  processed=0
+  workers=st.session_state.get('owit_workers',4)
+  j=0
+  with ThreadPoolExecutor(max_workers=4) as pool:
+   while j<len(batch):
+    active=batch[j:j+workers]
+    futures=[pool.submit(work,i) for i in active]
+    update_progress(processed)
+    j+=len(futures)
+    overloaded=False
+    for future in as_completed(futures):
+     i,result,err,elapsed=future.result()
+     if err and any(code in err for code in ('429','503','502','504')): overloaded=True
+     try:
+      if err: raise RuntimeError(err)
+      g,snap=result
+      snap_m=gpd.GeoSeries([snap],crs=4326).to_crs(crs).iloc[0]
+      shift=snap_m.distance(rows[i-1]['pour']); overlap=area(g.intersection(lake)); a=area(g)
+      flags=[]
+      if overlap>0.05: flags.append('Lake overlap / possible outflow')
+      if shift>60: flags.append('Snap displacement >60 m')
+      if snap_m.distance(rows[i-1]['line'])>30: flags.append('Snap >30 m from OHN reach')
+      cache[i]=dict(id=i,source="OWIT",area_km2=a,lake_overlap_km2=overlap,snap_distance_m=shift,review='; '.join(flags) or 'Direction unverified',flagged=bool(flags),geometry=mapping(g),snap=(snap.x,snap.y))
+     except Exception as exc:
+      errors[i]=str(exc)
+     finally: st.session_state.timings[f'OWIT WS-{i}']=elapsed
+     if i in cache and not err and cache[i].get('source')=='OWIT': errors.pop(i,None)
+     if i in cache and cache[i].get("source")=="OWIT" and i not in errors: verified.add(i)
+     if i in active: active.remove(i)
+     processed+=1
+     update_progress(processed)
+    if overloaded:
+     st.warning('OWIT is busy. Screening paused to avoid overloading the service. Click Identify and Screen Tributaries to resume.')
+     st.session_state['owit_workers']=2
+     break
+  st.session_state.timings['OWIT concurrency']=workers
+ if run_all:
+  unresolved=[i for i in lines if i not in cache or (cache[i].get('source')=='OIH' and threshold>0 and .75*threshold<=cache[i]['area_km2']<=1.25*threshold)]
+  if unresolved or errors:
+   progress_slot.warning(f'Screening incomplete — {len(unresolved)} pending verification; {len(errors)} failed. Click Identify and Screen Tributaries to resume.')
+  else:
+   progress_slot.success(f'Screening complete — {len(cache)}/{len(rows)} tributaries screened (100%). Review flagged results in Technical notes.')
+ estimates={i:r['area_km2'] for i,r in cache.items()}
+ ids=sorted(i for i,r in cache.items() if r['area_km2']>=threshold and not r['flagged'])
+ st.sidebar.markdown('**03 · Display watersheds**')
+ chosen=st.sidebar.multiselect('Select screened watersheds',ids,format_func=lambda i:f'WS-{i}',key='v5choose_'+str(hash((key,tuple(ids)))))
+ if st.sidebar.button('Display selected watersheds',disabled=not chosen,type='primary',use_container_width=True):
+  for i in chosen:
+   try:
+    if 'geometry' not in cache[i]:
+     from owit import cached_delineate
+     with st.spinner(f'Delineating WS-{i}'):
+      g,snap=cached_delineate(points[i-1],f'WS-{i}')
+     snap_m=gpd.GeoSeries([snap],crs=4326).to_crs(crs).iloc[0]
+     shift=snap_m.distance(rows[i-1]['pour']); overlap=area(g.intersection(lake)); actual=area(g)
+     flags=[]
+     if overlap>0.05: flags.append('Lake overlap / possible outflow')
+     if shift>60: flags.append('Snap displacement >60 m')
+     if snap_m.distance(rows[i-1]['line'])>30: flags.append('Snap >30 m from OHN reach')
+     cache[i].update(source='OWIT',oih_area_km2=cache[i]['area_km2'],area_km2=actual,lake_overlap_km2=overlap,snap_distance_m=shift,review='; '.join(flags) or 'Direction unverified',flagged=bool(flags),geometry=mapping(g),snap=(snap.x,snap.y))
+    if not cache[i]['flagged'] and cache[i]['area_km2']>=threshold:
+     st.session_state.basins[i]=(cache[i]['geometry'],'OWIT');st.session_state.snaps[i]=cache[i]['snap']
+    else: st.warning(f'WS-{i}: OWIT result flagged or below threshold; see technical notes.')
+   except Exception as exc: st.warning(f'WS-{i}: {exc}')
+  estimates={i:r['area_km2'] for i,r in cache.items()}
+  ids=sorted(i for i,r in cache.items() if r['area_km2']>=threshold and not r['flagged'])
+ completed=sorted(st.session_state.basins)
+ if completed:
+  remove_id=st.sidebar.selectbox('Remove watershed',completed,index=None,format_func=lambda i:f'WS-{i}')
+  if st.sidebar.button('Remove watershed',disabled=remove_id is None):
+   st.session_state.basins.pop(remove_id,None);st.session_state.snaps.pop(remove_id,None);st.rerun()
+ def public(r): return {k:v for k,v in r.items() if k not in ('geometry','snap')}
+ selected=[public(cache[i]) for i in ids if i in st.session_state.basins]
+ if pending and not run_all: st.caption('Click Identify and Screen Tributaries to verify pending or near-threshold estimates.')
+ if len(cache)<len(rows): st.warning('Screening incomplete. Click Identify and Screen Tributaries again to retry failed or remaining connections. Qualifying results are provisional.')
+ with st.expander('Tributary results and downloads'):
+  c1,c2,c3=st.columns(3);c1.metric('Lake area',f'{lp.loc[idx].geometry.area/1e6:,.2f} km²');c2.metric('Screened candidates above threshold',len(ids));c3.metric('Minimum drainage area',f'{threshold:g} km²')
+  inventory=[dict(**public(cache[i]),latitude=shores[i-1].y,longitude=shores[i-1].x) for i in ids]
+  table_key='tributary_selection_'+hashlib.sha256(repr((key,tuple(ids))).encode()).hexdigest()
+  event=st.dataframe(pd.DataFrame(inventory),hide_index=True,key=table_key,on_select='rerun',selection_mode='single-row')
+  positions=event.selection.rows
+  focus_id=ids[positions[0]] if positions and 0<=positions[0]<len(ids) else None
+  st.download_button('Download candidate outlets CSV',pd.DataFrame(inventory).to_csv(index=False),'candidate_outlets.csv')
+  for label,geoms,filename in [('Outlet points',dict(enumerate(shores,1)),'candidate_outlets.geojson'),('Streamlines',lines,'streamlines.geojson')]:
+   st.download_button('Download '+label+' GeoJSON',json.dumps(dict(type='FeatureCollection',features=[dict(type='Feature',geometry=mapping(geoms[i]),properties=public(cache[i])) for i in ids])),filename)
+ draw_map(lake,ids,lines,points,shores,estimates,selected=selected,focus_id=focus_id,map_suffix=f'_focus_{focus_id}')
+ with st.expander('Watershed results and downloads'):
+  st.metric('Displayed watersheds',len(selected));st.dataframe(pd.DataFrame(selected))
   if selected:
-   st.download_button('Export selected watersheds CSV',pd.DataFrame(selected).to_csv(index=False),'watersheds.csv')
-   st.download_button('Export selected watershed polygons GeoJSON',json.dumps({'type':'FeatureCollection','features':features}),'watersheds.geojson')
-  st.warning('Preliminary only: shoreline candidates may include outflows, duplicates or missed tributaries. OWIT and OIH are experimental; Global uses global terrain. Check snapped outlets, lake overlap and nested basins before engineering use.')
-  m=make_map();m.fit_bounds([[s,w],[n,e]]);folium.GeoJson(mapping(lake),name='Lake',style_function=lambda f:{'color':'#3183bd','fillColor':'#91c8e7','fillOpacity':.65}).add_to(m)
-  streams=folium.FeatureGroup(name='Tributaries').add_to(m)
-  inlets=folium.FeatureGroup(name='Pour points').add_to(m)
-  polygons=folium.FeatureGroup(name='Watershed boundaries').add_to(m)
-  labels=folium.FeatureGroup(name='Area labels').add_to(m)
-  for r in selected:
-   i=r['id']; q=Point(*st.session_state.snaps[i]) if i in st.session_state.snaps else points[i-1]; local=pts[i-1][1]
-   folium.GeoJson(mapping(lines[i]),style_function=lambda f:{'color':'#16803c','weight':3}).add_to(streams)
-   folium.CircleMarker([q.y,q.x],radius=4,color='green',tooltip=f"WS-{i}: {r['area_km2']:.2f} km²").add_to(inlets)
-   geom=st.session_state.basins[i][0]
-   folium.GeoJson(geom,tooltip=f"WS-{i}: {r['area_km2']:.2f} km²",style_function=lambda f:{'color':'green','fillOpacity':.18}).add_to(polygons)
-   label=shape(geom).representative_point()
-   folium.Marker([label.y,label.x],icon=folium.DivIcon(html=f'<div style="white-space:nowrap;font-size:12px;font-weight:bold;color:#14532d">WS-{i}: {r["area_km2"]:.2f} km²</div>')).add_to(labels)
-  if selected:
-   from shapely.ops import unary_union
-   x1,y1,x2,y2=unary_union([lake]+[shape(st.session_state.basins[r['id']][0]) for r in selected]).bounds
-   m.fit_bounds([[y1,x1],[y2,x2]])
-  folium.LayerControl().add_to(m)
-  st_folium(m,height=800,use_container_width=True,returned_objects=[],key='filtered_watersheds_'+str(hash((key,threshold,basemap,tuple(r['id'] for r in selected)))))
-
-except Exception as e: st.error(f'HydroScreen processing issue: {e}');st.info('Check the network connection and source data, then retry.')
+   st.download_button('Export watersheds CSV',pd.DataFrame(selected).to_csv(index=False),'watersheds.csv')
+   st.download_button('Export watershed polygons GeoJSON',json.dumps(dict(type='FeatureCollection',features=[dict(type='Feature',geometry=cache[r['id']]['geometry'],properties=r) for r in selected])),'watersheds.geojson')
+ with st.expander('Technical notes and limitations'):
+  st.write('Experimental Ontario-only screening. OHN candidates are filtered by original line orientation, assuming downstream digitization. Direction remains subject to review. OIH provides experimental upstream cell counts at nearby stream cells. Unmatched, ambiguous and near-threshold estimates are checked with OWIT. The 25% buffer and geometric tolerances are experimental; false exclusions remain possible. Review all candidates below. Review snapping, lake overlap, nested basins and missed connections. No total area is reported.')
+  st.caption('Successful OWIT results are cached on the server for 30 days; cloud restarts may erase the cache. Screening pauses on server overload and resumes with two workers.')
+  st.caption('Provisional review thresholds: 60 m snap displacement, 30 m distance from OHN reach, 0.05 km² lake overlap. Flagged candidates excluded from qualifying results; review below.')
+  st.dataframe(pd.DataFrame([public(r) for r in cache.values()]),hide_index=True)
+  if errors: st.write(errors)
+  with st.expander('Performance diagnostics'): st.write(st.session_state.timings)
+except Exception as e: st.error(f'WaterBench processing issue: {e}')
