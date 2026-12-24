@@ -100,7 +100,7 @@ st.markdown("""
 .hs-version {margin-left:auto;font-size:12px;color:#C2DCE5;}
 </style>
 """, unsafe_allow_html=True)
-st.markdown("""<div class="hs-header"><svg width="30" height="30" viewBox="0 0 40 40" fill="none" aria-hidden="true"><path d="M3 13 Q10 5 20 13 T37 13 M3 21 Q10 13 20 21 T37 21 M3 29 Q10 21 20 29 T37 29" stroke="#80D5E3" stroke-width="3" stroke-linecap="round"/></svg><div><div class="hs-title">WaterBench</div><div class="hs-sub">Water Resources Intelligence</div></div><div class="hs-version">V5.9 experimental</div></div>""", unsafe_allow_html=True)
+st.markdown("""<div class="hs-header"><svg width="30" height="30" viewBox="0 0 40 40" fill="none" aria-hidden="true"><path d="M3 13 Q10 5 20 13 T37 13 M3 21 Q10 13 20 21 T37 21 M3 29 Q10 21 20 29 T37 29" stroke="#80D5E3" stroke-width="3" stroke-linecap="round"/></svg><div><div class="hs-title">WaterBench</div><div class="hs-sub">Water Resources Intelligence</div></div><div class="hs-version">V5.9.1 experimental</div></div>""", unsafe_allow_html=True)
 with st.sidebar:
  st.header('Analysis settings')
  with st.expander('About WaterBench', expanded=False):
@@ -269,7 +269,8 @@ try:
    from pathlib import Path
    start=time.perf_counter()
    live_status('Loading OIH rasters')
-   engine=LiveOIH(Path(__file__).parent/'oih_data')
+   from oih_download import get_rasters, NW_URL
+   engine=LiveOIH(get_rasters(NW_URL,live_status))
    try:
     for i,row in enumerate(rows,1):
      live_status('Live OIH upstream tracing',i-1,len(rows),f'Processing WS-{i}')
