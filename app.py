@@ -100,7 +100,7 @@ st.markdown("""
 .hs-version {margin-left:auto;font-size:12px;color:#C2DCE5;}
 </style>
 """, unsafe_allow_html=True)
-st.markdown("""<div class="hs-header"><svg width="30" height="30" viewBox="0 0 40 40" fill="none" aria-hidden="true"><path d="M3 13 Q10 5 20 13 T37 13 M3 21 Q10 13 20 21 T37 21 M3 29 Q10 21 20 29 T37 29" stroke="#80D5E3" stroke-width="3" stroke-linecap="round"/></svg><div><div class="hs-title">WaterBench</div><div class="hs-sub">Water Resources Intelligence</div></div><div class="hs-version">V5.9.1 experimental</div></div>""", unsafe_allow_html=True)
+st.markdown("""<div class="hs-header"><svg width="30" height="30" viewBox="0 0 40 40" fill="none" aria-hidden="true"><path d="M3 13 Q10 5 20 13 T37 13 M3 21 Q10 13 20 21 T37 21 M3 29 Q10 21 20 29 T37 29" stroke="#80D5E3" stroke-width="3" stroke-linecap="round"/></svg><div><div class="hs-title">WaterBench</div><div class="hs-sub">Water Resources Intelligence</div></div><div class="hs-version">V5.9.2 experimental</div></div>""", unsafe_allow_html=True)
 with st.sidebar:
  st.header('Analysis settings')
  with st.expander('About WaterBench', expanded=False):
@@ -151,9 +151,9 @@ def live_status(activity, done=None, total=None, detail=''):
  import streamlit.components.v1 as components
  elapsed=max(0,time.monotonic()-run_started)
  with progress_slot.container():
-  components.html(f'''<div style="font:14px Arial;color:#123B50;background:#F0F5F7;padding:12px;border-radius:8px"><style>@keyframes spin{{to{{transform:rotate(360deg)}}}} .wheel{{display:inline-block;width:14px;height:14px;border:3px solid #c2dce5;border-top-color:#087e91;border-radius:50%;animation:spin .8s linear infinite;vertical-align:middle}}</style><span class="wheel"></span> <b>Running — {html.escape(activity)}</b><span style="float:right" id="clock"></span><div style="margin-top:8px">{html.escape(detail)}</div><script>const start=performance.now()-{elapsed*1000:.0f};function tick(){{const n=Math.floor((performance.now()-start)/1000);document.getElementById('clock').textContent='Elapsed '+Math.floor(n/60)+':'+String(n%60).padStart(2,'0');}}tick();setInterval(tick,1000);</script></div>''',height=82)
+  components.html(f'''<div style="font:14px Arial;color:#123B50;background:#F0F5F7;padding:12px;border-radius:8px"><style>@keyframes spin{{to{{transform:rotate(360deg)}}}} .wheel{{display:inline-block;width:14px;height:14px;border:3px solid #c2dce5;border-top-color:#087e91;border-radius:50%;animation:spin .8s linear infinite;vertical-align:middle}}</style><span class="wheel"></span> <b>Running — {html.escape(activity)}</b><span style="float:right" id="clock"></span><div style="margin-top:8px">{html.escape(detail)}</div><script>const start=performance.now()-{elapsed*1000:.0f};function tick(){{const n=Math.floor((performance.now()-start)/1000);document.getElementById('clock').textContent='Elapsed '+Math.floor(n/60)+':'+String(n%60).padStart(2,'0');}}tick();setInterval(tick,1000);</script></div>''',height=58 if not detail else 78)
   if total is not None and total>0:
-   st.markdown(f'**{done/total:.1%}** — {done:,} of {total:,} checked')
+   st.markdown(f'**{done/total:.1%}**')
    st.progress(done/total)
   else:
    st.markdown('Processing — waiting for measurable work units.')
@@ -234,6 +234,16 @@ try:
   st.session_state.snaps={}
   st.session_state.timings={}
   st.session_state.hybrid_loaded=False
+ from oih_download import REGIONS, suggest_region, region_url
+ suggested=suggest_region(lat,lon)
+ region=st.sidebar.selectbox('OIH region', ['Auto']+list(REGIONS),format_func=lambda v: f'Auto (suggested: {REGIONS[suggested]})' if v=='Auto' else REGIONS[v],key='oih_region_'+str(location_key))
+ region_code=suggested if region=='Auto' else region
+ st.sidebar.caption('Automatic region is approximate; select another package near watershed boundaries.')
+ if st.session_state.get('oih_region_code')!=region_code:
+  st.session_state.oih_region_code=region_code
+  st.session_state.hybrid_loaded=False
+  st.session_state.screened_owit={i:r for i,r in st.session_state.screened_owit.items() if r.get('source')=='OWIT'}
+  st.session_state.errors={}
  run_all=st.sidebar.button('Identify and Screen Tributaries',type='primary',use_container_width=True)
  if run_all:
   run_started=time.monotonic()
@@ -249,7 +259,7 @@ try:
    start=time.perf_counter()
    live_status('Identifying OHN shoreline tributaries')
    def shoreline_progress(done,total,found):
-    live_status('Identifying OHN shoreline tributaries',done,total,f'{done:,} of {total:,} watercourse features checked · {found:,} inflows identified')
+    live_status('Identifying OHN shoreline tributaries',done,total)
    rows=shoreline_candidates(ohn,lp.loc[idx].geometry,progress=shoreline_progress)
    st.session_state.candidates=rows
    st.session_state.screened_owit={};st.session_state.errors={};st.session_state.basins={};st.session_state.snaps={}
@@ -269,15 +279,15 @@ try:
    from pathlib import Path
    start=time.perf_counter()
    live_status('Loading OIH rasters')
-   from oih_download import get_rasters, NW_URL
-   engine=LiveOIH(get_rasters(NW_URL,live_status))
+   from oih_download import get_rasters
+   engine=LiveOIH(get_rasters(region_url(region_code),lambda activity,done,total,detail: live_status(f"{activity} ({region_code})",done,total,detail)))
    try:
     for i,row in enumerate(rows,1):
      live_status('Live OIH upstream tracing',i-1,len(rows),f'Processing WS-{i}')
      if i in cache: continue
      try:
       value=engine.estimate(row,crs,lp.loc[idx].geometry)
-      cache[i]=dict(id=i,source='OIH',area_km2=value,flagged=False,review='Experimental raster snap; verify with OWIT')
+      cache[i]=dict(id=i,source='OIH',oih_region=region_code,area_km2=value,flagged=False,review='Experimental raster snap; verify with OWIT')
      except ValueError: pass
    finally: engine.close()
    st.session_state.hybrid_loaded=True

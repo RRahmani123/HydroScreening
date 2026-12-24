@@ -48,3 +48,18 @@ def get_rasters(url=NW_URL, progress=lambda *args: None):
             for name in FILES: (folder/name).unlink(missing_ok=True)
             raise
         finally: archive.unlink(missing_ok=True)
+
+
+REGIONS = {'NW':'North West','NC':'North Central','NE':'North East','SW':'South West','SE':'South East','FNW':'Far North West','FNE':'Far North East','FNC1':'Far North Central 1','FNC2':'Far North Central 2'}
+
+def region_url(code):
+    if code not in REGIONS: raise ValueError('Unknown OIH region')
+    return NW_URL.replace('Package-NW.zip', f'Package-{code}.zip')
+
+def suggest_region(lat, lon):
+    # Geographic heuristic only, not official watershed boundaries.
+    if lat >= 51.5:
+        return 'FNW' if lon < -91 else 'FNC1' if lon < -86 else 'FNC2' if lon < -82 else 'FNE'
+    if lat < 46:
+        return 'SW' if lon < -80 else 'SE'
+    return 'NW' if lon < -89 else 'NC' if lon < -83 else 'NE'

@@ -1,4 +1,4 @@
-"""Live D8 upstream tracing, experimental NW Ontario. No accumulation raster."""
+"""Live D8 upstream tracing, experimental Ontario regional packages. No accumulation raster."""
 import numpy as np
 import rasterio
 from rasterio.windows import Window
@@ -35,7 +35,7 @@ class LiveOIH:
         t=Transformer.from_crs(crs,self.f.crs,always_xy=True)
         back=Transformer.from_crs(self.f.crs,crs,always_xy=True)
         q=row['pour']; x,y=t.transform(q.x,q.y); r,c=self.s.index(x,y)
-        if not (3<=r<self.s.height-3 and 3<=c<self.s.width-3): raise ValueError('Outside NW raster')
+        if not (3<=r<self.s.height-3 and 3<=c<self.s.width-3): raise ValueError('Outside selected regional raster')
         a=self.s.read(1,window=Window(c-3,r-3,7,7)); candidates=[]
         for yy,xx in zip(*np.where(a==1)):
             sx,sy=self.s.xy(r-3+int(yy),c-3+int(xx)); p=Point(*back.transform(sx,sy))
