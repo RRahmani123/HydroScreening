@@ -100,7 +100,7 @@ st.markdown("""
 .hs-version {margin-left:auto;font-size:12px;color:#C2DCE5;}
 </style>
 """, unsafe_allow_html=True)
-st.markdown("""<div class="hs-header"><svg width="30" height="30" viewBox="0 0 40 40" fill="none" aria-hidden="true"><path d="M3 13 Q10 5 20 13 T37 13 M3 21 Q10 13 20 21 T37 21 M3 29 Q10 21 20 29 T37 29" stroke="#80D5E3" stroke-width="3" stroke-linecap="round"/></svg><div><div class="hs-title">WaterBench</div><div class="hs-sub">Water Resources Intelligence</div></div><div class="hs-version">V5.9.3 experimental</div></div>""", unsafe_allow_html=True)
+st.markdown("""<div class="hs-header"><svg width="30" height="30" viewBox="0 0 40 40" fill="none" aria-hidden="true"><path d="M3 13 Q10 5 20 13 T37 13 M3 21 Q10 13 20 21 T37 21 M3 29 Q10 21 20 29 T37 29" stroke="#80D5E3" stroke-width="3" stroke-linecap="round"/></svg><div><div class="hs-title">WaterBench</div><div class="hs-sub">Water Resources Intelligence</div></div><div class="hs-version">V5.9.2 experimental</div></div>""", unsafe_allow_html=True)
 with st.sidebar:
  st.header('Analysis settings')
  with st.expander('About WaterBench', expanded=False):
@@ -161,7 +161,7 @@ def live_status(activity, done=None, total=None, detail=''):
 
 map_slot=st.empty()
 
-def draw_map(lake, ids=(), lines=None, points=None, shores=None, estimates=None, references=None, rejected_lines=(), selected=(), map_suffix="", focus_id=None, unresolved=(), records=None):
+def draw_map(lake, ids=(), lines=None, points=None, shores=None, estimates=None, references=None, rejected_lines=(), selected=(), map_suffix="", focus_id=None):
  m=make_map()
  lake_key=lake.wkb_hex
  # Browser-side map navigation must not trigger a Streamlit rerun.
@@ -174,57 +174,31 @@ def draw_map(lake, ids=(), lines=None, points=None, shores=None, estimates=None,
  polygons=folium.FeatureGroup(name='Watershed boundaries').add_to(m)
  snaps=folium.FeatureGroup(name='OWIT pour points').add_to(m)
  wslabels=folium.FeatureGroup(name='Watershed labels').add_to(m)
- uncertain=folium.FeatureGroup(name='Unverified tributaries',show=True).add_to(m)
- links=[]
- records=records or {}
- for i in sorted(set(ids)|set(unresolved)):
-  shore=shores[i-1]; r=records.get(i,{})
-  unknown=i in unresolved
-  color='#e58a16' if unknown else '#16803c'
-  value=f'{estimates[i]:.2f} km²' if i in estimates else 'Not available'
-  status='Unverified / review required' if unknown else 'Above minimum threshold'
-  source=r.get('source','Not available')
-  info=f'<b>WS-{i}</b><br>Drainage area: {value}<br>Source: {source}<br>{status}'
-  style={'color':color,'weight':3,'dashArray':'7 5' if unknown else None}
-  line=folium.GeoJson(mapping(lines[i]),style_function=lambda f,style=style:style).add_to(uncertain if unknown else streams)
-  marker=folium.CircleMarker([shore.y,shore.x],radius=5,color=color if unknown else 'orange',fill=True,fill_opacity=.8,tooltip=f'WS-{i}: {value}').add_to(uncertain if unknown else inlets)
-  links.append(dict(line=line.get_name(),marker=marker.get_name(),info=info,style=style,id=i))
-  if not unknown:
-   folium.Marker([shore.y,shore.x],icon=folium.DivIcon(html=f'<div style="white-space:nowrap;font-size:11px;color:#713f12;pointer-events:none">WS-{i}: {estimates[i]:.1f} km²</div>'),interactive=False).add_to(labels)
+ for i in ids:
+  if i not in estimates: continue
+  shore=shores[i-1]
+  info=f'WS-{i}: {estimates[i]:.2f} km²'
+  folium.GeoJson(mapping(lines[i]),style_function=lambda f,active=i==focus_id:{'color':'#16803c','weight':6 if active else 3},popup=folium.Popup(info)).add_to(streams)
+  folium.CircleMarker([shore.y,shore.x],radius=5,color='orange',tooltip=info,popup=folium.Popup(info)).add_to(inlets)
+  folium.Marker([shore.y,shore.x],icon=folium.DivIcon(html=f'<div style="white-space:nowrap;font-size:11px;color:#713f12">WS-{i}: {estimates[i]:.1f} km²</div>')).add_to(labels)
  for r in selected:
   i=r['id']; geom=st.session_state.basins[i][0]; q=Point(*st.session_state.snaps[i]) if i in st.session_state.snaps else points[i-1]
   folium.GeoJson(geom,tooltip=f"WS-{i}: {r['area_km2']:.2f} km²",style_function=lambda f:{'color':'green','fillOpacity':.18}).add_to(polygons)
   folium.CircleMarker([q.y,q.x],radius=4,color='green',tooltip=f'OWIT WS-{i}').add_to(snaps)
   label=shape(geom).representative_point()
   folium.Marker([label.y,label.x],icon=folium.DivIcon(html=f'<div style="white-space:nowrap;font-size:12px;font-weight:bold;color:#14532d">WS-{i}: {r["area_km2"]:.2f} km²</div>')).add_to(wslabels)
+ if shores:
+  pending=folium.FeatureGroup(name='All potential OHN inflows',show=True).add_to(m)
+  for i,p in enumerate(shores,1):
+   folium.CircleMarker([p.y,p.x],radius=3,color='#777777',tooltip=f'WS-{i}').add_to(pending)
  if focus_id in ids:
   p=shores[focus_id-1]
   m.fit_bounds([[p.y,p.x],[p.y,p.x]],max_zoom=14)
- # Register linked line/marker selection after all Leaflet layers are created.
- interaction=MacroElement()
- interaction._template=Template("""{% macro script(this, kwargs) %}
- (function(map, items, focus) {
-   let active=null;
-   function select(item, point) {
-     if(active) { active.line.setStyle(active.style); active.marker.setRadius(5); }
-     active=item;
-     item.line.setStyle({weight:7}); item.marker.setRadius(9);
-     L.popup({autoPan:false}).setLatLng(point || item.marker.getLatLng()).setContent(item.info).openOn(map);
-   }
-   items.forEach(function(item) {
-     item.line.on('click',function(e){select(item,e.latlng);});
-     item.marker.on('click',function(e){select(item,e.latlng);});
-     if(item.id===focus) select(item);
-   });
- })( {{this._parent.get_name()}}, [{{this.items}}], {{this.focus}} );
- {% endmacro %}""")
- interaction.items=','.join('{line:'+x['line']+',marker:'+x['marker']+',info:'+json.dumps(x['info'])+',style:'+json.dumps(x['style'])+',id:'+str(x['id'])+'}' for x in links)
- interaction.focus=json.dumps(focus_id)
- interaction.add_to(m)
+  folium.CircleMarker([p.y,p.x],radius=11,color='orange',weight=3,fill=False,popup=folium.Popup(f'WS-{focus_id}: {estimates[focus_id]:.2f} km²',show=True)).add_to(m)
  folium.LayerControl(collapsed=True).add_to(m)
  with map_slot.container():
   st_folium(m,height=550,use_container_width=True,returned_objects=[],key='hydroscreen_map_'+hashlib.sha256(lake_key.encode()).hexdigest()+map_suffix)
-  st.markdown("""<div style="display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;font-size:13px;padding:8px 4px"><strong>Map legend</strong><span><span style="color:#3183bd">■</span> Lake boundary</span><span><span style="color:#16803c">━</span> Screened tributary</span><span><span style="color:orange">●</span> Inlet</span><span><span style="color:#e58a16">┄</span> Unverified tributary</span><span><span style="color:green">■</span> Watershed / OWIT point</span></div>""",unsafe_allow_html=True)
+  st.markdown("""<div style="display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;font-size:13px;padding:8px 4px"><strong>Map legend</strong><span><span style="color:#3183bd">■</span> Lake boundary</span><span><span style="color:#16803c">━</span> Tributary</span><span><span style="color:orange">●</span> Candidate inlet</span><span><span style="color:green">■</span> Watershed / OWIT point</span></div>""",unsafe_allow_html=True)
   st.caption('Click the map to activate mouse-wheel zoom. Move the pointer outside the map to resume normal page scrolling. + / − buttons are always available.')
 
 try:
@@ -321,7 +295,7 @@ try:
   except Exception as exc: st.warning(f'OIH unavailable; using OWIT fallback: {exc}')
  # Verify near-threshold estimates, including on threshold changes when screening is requested.
  pending=[i for i in lines if i not in cache or (cache[i].get('source')=='OIH' and threshold>0 and .75*threshold<=cache[i]['area_km2']<=1.25*threshold)]
- 
+ st.sidebar.caption(f'{len(cache)} of {len(rows)} connections screened; {len(errors)} failed.')
  if run_all and pending:
   from owit import delineate, metadata
   try:
@@ -376,17 +350,18 @@ try:
      processed+=1
      update_progress(processed)
     if overloaded:
-     st.session_state.timings['OWIT overload']='Remaining candidates unverified'
+     st.warning('OWIT is busy. Screening paused to avoid overloading the service. Click Identify and Screen Tributaries to resume.')
      st.session_state['owit_workers']=2
      break
   st.session_state.timings['OWIT concurrency']=workers
- def unresolved_ids():
-  return {i for i in lines if i not in cache or i in errors or cache[i].get('flagged') or (cache[i].get('source')=='OIH' and threshold>0 and .75*threshold<=cache[i]['area_km2']<=1.25*threshold)}
- unresolved=unresolved_ids()
  if run_all:
-  progress_slot.success('Screening finished — Results available.')
+  unresolved=[i for i in lines if i not in cache or (cache[i].get('source')=='OIH' and threshold>0 and .75*threshold<=cache[i]['area_km2']<=1.25*threshold)]
+  if unresolved or errors:
+   progress_slot.warning(f'Screening incomplete — {len(unresolved)} pending verification; {len(errors)} failed. Click Identify and Screen Tributaries to resume.')
+  else:
+   progress_slot.success(f'Screening complete — {len(cache)}/{len(rows)} tributaries screened (100%). Review flagged results in Technical notes.')
  estimates={i:r['area_km2'] for i,r in cache.items()}
- ids=sorted(i for i,r in cache.items() if r['area_km2']>=threshold and i not in unresolved)
+ ids=sorted(i for i,r in cache.items() if r['area_km2']>=threshold and not r['flagged'])
  st.sidebar.markdown('**03 · Display watersheds**')
  chosen=st.sidebar.multiselect('Select screened watersheds',ids,format_func=lambda i:f'WS-{i}',key='v5choose_'+str(hash((key,tuple(ids)))))
  if st.sidebar.button('Display selected watersheds',disabled=not chosen,type='primary',use_container_width=True):
@@ -408,8 +383,7 @@ try:
     else: st.warning(f'WS-{i}: OWIT result flagged or below threshold; see technical notes.')
    except Exception as exc: st.warning(f'WS-{i}: {exc}')
   estimates={i:r['area_km2'] for i,r in cache.items()}
-  unresolved=unresolved_ids()
-  ids=sorted(i for i,r in cache.items() if r['area_km2']>=threshold and i not in unresolved)
+  ids=sorted(i for i,r in cache.items() if r['area_km2']>=threshold and not r['flagged'])
  completed=sorted(st.session_state.basins)
  if completed:
   remove_id=st.sidebar.selectbox('Remove watershed',completed,index=None,format_func=lambda i:f'WS-{i}')
@@ -417,6 +391,8 @@ try:
    st.session_state.basins.pop(remove_id,None);st.session_state.snaps.pop(remove_id,None);st.rerun()
  def public(r): return {k:v for k,v in r.items() if k not in ('geometry','snap')}
  selected=[public(cache[i]) for i in ids if i in st.session_state.basins]
+ if pending and not run_all: st.caption('Click Identify and Screen Tributaries to verify pending or near-threshold estimates.')
+ if len(cache)<len(rows): st.warning('Screening incomplete. Click Identify and Screen Tributaries again to retry failed or remaining connections. Qualifying results are provisional.')
  with st.expander('Tributary results and downloads'):
   c1,c2,c3=st.columns(3);c1.metric('Lake area',f'{lp.loc[idx].geometry.area/1e6:,.2f} km²');c2.metric('Screened candidates above threshold',len(ids));c3.metric('Minimum drainage area',f'{threshold:g} km²')
   inventory=[dict(**public(cache[i]),latitude=shores[i-1].y,longitude=shores[i-1].x) for i in ids]
@@ -427,7 +403,7 @@ try:
   st.download_button('Download candidate outlets CSV',pd.DataFrame(inventory).to_csv(index=False),'candidate_outlets.csv')
   for label,geoms,filename in [('Outlet points',dict(enumerate(shores,1)),'candidate_outlets.geojson'),('Streamlines',lines,'streamlines.geojson')]:
    st.download_button('Download '+label+' GeoJSON',json.dumps(dict(type='FeatureCollection',features=[dict(type='Feature',geometry=mapping(geoms[i]),properties=public(cache[i])) for i in ids])),filename)
- draw_map(lake,ids,lines,points,shores,estimates,selected=selected,focus_id=focus_id,map_suffix=f'_focus_{focus_id}',unresolved=unresolved,records=cache)
+ draw_map(lake,ids,lines,points,shores,estimates,selected=selected,focus_id=focus_id,map_suffix=f'_focus_{focus_id}')
  with st.expander('Watershed results and downloads'):
   st.metric('Displayed watersheds',len(selected));st.dataframe(pd.DataFrame(selected))
   if selected:
@@ -438,8 +414,6 @@ try:
   st.caption('Successful OWIT results are cached on the server for 30 days; cloud restarts may erase the cache. Screening pauses on server overload and resumes with two workers.')
   st.caption('Provisional review thresholds: 60 m snap displacement, 30 m distance from OHN reach, 0.05 km² lake overlap. Flagged candidates excluded from qualifying results; review below.')
   st.dataframe(pd.DataFrame([public(r) for r in cache.values()]),hide_index=True)
-  st.write(f"Unverified tributaries: {len(unresolved)}")
-  if unresolved: st.write(sorted(unresolved))
   if errors: st.write(errors)
   with st.expander('Performance diagnostics'): st.write(st.session_state.timings)
 except Exception as e: st.error(f'WaterBench processing issue: {e}')
