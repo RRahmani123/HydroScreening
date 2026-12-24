@@ -100,7 +100,7 @@ st.markdown("""
 .hs-version {margin-left:auto;font-size:12px;color:#C2DCE5;}
 </style>
 """, unsafe_allow_html=True)
-st.markdown("""<div class="hs-header"><svg width="30" height="30" viewBox="0 0 40 40" fill="none" aria-hidden="true"><path d="M3 13 Q10 5 20 13 T37 13 M3 21 Q10 13 20 21 T37 21 M3 29 Q10 21 20 29 T37 29" stroke="#80D5E3" stroke-width="3" stroke-linecap="round"/></svg><div><div class="hs-title">WaterBench</div><div class="hs-sub">Water Resources Intelligence</div></div><div class="hs-version">V5.9.3 experimental</div></div>""", unsafe_allow_html=True)
+st.markdown("""<div class="hs-header"><svg width="30" height="30" viewBox="0 0 40 40" fill="none" aria-hidden="true"><path d="M3 13 Q10 5 20 13 T37 13 M3 21 Q10 13 20 21 T37 21 M3 29 Q10 21 20 29 T37 29" stroke="#80D5E3" stroke-width="3" stroke-linecap="round"/></svg><div><div class="hs-title">WaterBench</div><div class="hs-sub">Water Resources Intelligence</div></div><div class="hs-version">V5.9.4 experimental</div></div>""", unsafe_allow_html=True)
 with st.sidebar:
  st.header('Analysis settings')
  with st.expander('About WaterBench', expanded=False):
@@ -175,21 +175,25 @@ def draw_map(lake, ids=(), lines=None, points=None, shores=None, estimates=None,
  snaps=folium.FeatureGroup(name='OWIT pour points').add_to(m)
  wslabels=folium.FeatureGroup(name='Watershed labels').add_to(m)
  uncertain=folium.FeatureGroup(name='Unverified tributaries',show=True).add_to(m)
+ below=folium.FeatureGroup(name='Below-threshold tributaries',show=True).add_to(m)
  links=[]
  records=records or {}
- for i in sorted(set(ids)|set(unresolved)):
+ ids=set(ids)
+ unresolved=set(unresolved)
+ for i in sorted(lines or {}):
   shore=shores[i-1]; r=records.get(i,{})
-  unknown=i in unresolved
-  color='#e58a16' if unknown else '#16803c'
+  unknown=i in unresolved or i not in (estimates or {})
+  qualifies=i in ids and not unknown
+  color='#e58a16' if unknown else '#16803c' if qualifies else '#888888'
   value=f'{estimates[i]:.2f} km²' if i in estimates else 'Not available'
-  status='Unverified / review required' if unknown else 'Above minimum threshold'
+  status='Unverified / review required' if unknown else 'Above minimum threshold' if qualifies else 'Below minimum threshold'
   source=r.get('source','Not available')
   info=f'<b>WS-{i}</b><br>Drainage area: {value}<br>Source: {source}<br>{status}'
   style={'color':color,'weight':3,'dashArray':'7 5' if unknown else None}
-  line=folium.GeoJson(mapping(lines[i]),style_function=lambda f,style=style:style).add_to(uncertain if unknown else streams)
-  marker=folium.CircleMarker([shore.y,shore.x],radius=5,color=color if unknown else 'orange',fill=True,fill_opacity=.8,tooltip=f'WS-{i}: {value}').add_to(uncertain if unknown else inlets)
+  line=folium.GeoJson(mapping(lines[i]),style_function=lambda f,style=style:style).add_to(uncertain if unknown else streams if qualifies else below)
+  marker=folium.CircleMarker([shore.y,shore.x],radius=5,color='orange' if qualifies else color,fill=True,fill_opacity=.8,tooltip=f'WS-{i}: {value}').add_to(uncertain if unknown else inlets if qualifies else below)
   links.append(dict(line=line.get_name(),marker=marker.get_name(),info=info,style=style,id=i))
-  if not unknown:
+  if qualifies:
    folium.Marker([shore.y,shore.x],icon=folium.DivIcon(html=f'<div style="white-space:nowrap;font-size:11px;color:#713f12;pointer-events:none">WS-{i}: {estimates[i]:.1f} km²</div>'),interactive=False).add_to(labels)
  for r in selected:
   i=r['id']; geom=st.session_state.basins[i][0]; q=Point(*st.session_state.snaps[i]) if i in st.session_state.snaps else points[i-1]
@@ -224,7 +228,7 @@ def draw_map(lake, ids=(), lines=None, points=None, shores=None, estimates=None,
  folium.LayerControl(collapsed=True).add_to(m)
  with map_slot.container():
   st_folium(m,height=550,use_container_width=True,returned_objects=[],key='hydroscreen_map_'+hashlib.sha256(lake_key.encode()).hexdigest()+map_suffix)
-  st.markdown("""<div style="display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;font-size:13px;padding:8px 4px"><strong>Map legend</strong><span><span style="color:#3183bd">■</span> Lake boundary</span><span><span style="color:#16803c">━</span> Screened tributary</span><span><span style="color:orange">●</span> Inlet</span><span><span style="color:#e58a16">┄</span> Unverified tributary</span><span><span style="color:green">■</span> Watershed / OWIT point</span></div>""",unsafe_allow_html=True)
+  st.markdown("""<div style="display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;font-size:13px;padding:8px 4px"><strong>Map legend</strong><span><span style="color:#3183bd">■</span> Lake boundary</span><span><span style="color:#16803c">━</span> Screened tributary</span><span><span style="color:orange">●</span> Inlet</span><span><span style="color:#e58a16">┄</span> Unverified tributary</span><span><span style="color:#888888">━ ●</span> Below-threshold tributary / inlet</span><span><span style="color:green">■</span> Watershed / OWIT point</span></div>""",unsafe_allow_html=True)
   st.caption('Click the map to activate mouse-wheel zoom. Move the pointer outside the map to resume normal page scrolling. + / − buttons are always available.')
 
 try:
@@ -334,7 +338,7 @@ try:
   # Render the lake and candidate points before blocking on remote jobs.
   preview_estimates={i:r['area_km2'] for i,r in cache.items()}
   preview_ids=[i for i,r in cache.items() if r['area_km2']>=threshold and not r['flagged']]
-  draw_map(lake,preview_ids,lines,points,shores,preview_estimates,map_suffix="_preview")
+  draw_map(lake,preview_ids,lines,points,shores,preview_estimates,map_suffix="_preview",unresolved=set(batch),records=cache)
   verified=set(lines)-set(batch)
   active=[]
   def update_progress(processed):
