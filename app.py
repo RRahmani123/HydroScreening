@@ -100,7 +100,7 @@ st.markdown("""
 .hs-version {margin-left:auto;font-size:12px;color:#C2DCE5;}
 </style>
 """, unsafe_allow_html=True)
-st.markdown("""<div class="hs-header"><svg width="30" height="30" viewBox="0 0 40 40" fill="none" aria-hidden="true"><path d="M3 13 Q10 5 20 13 T37 13 M3 21 Q10 13 20 21 T37 21 M3 29 Q10 21 20 29 T37 29" stroke="#80D5E3" stroke-width="3" stroke-linecap="round"/></svg><div><div class="hs-title">WaterBench</div><div class="hs-sub">Water Resources Intelligence</div></div><div class="hs-version">V5.9.5 experimental</div></div>""", unsafe_allow_html=True)
+st.markdown("""<div class="hs-header"><svg width="30" height="30" viewBox="0 0 40 40" fill="none" aria-hidden="true"><path d="M3 13 Q10 5 20 13 T37 13 M3 21 Q10 13 20 21 T37 21 M3 29 Q10 21 20 29 T37 29" stroke="#80D5E3" stroke-width="3" stroke-linecap="round"/></svg><div><div class="hs-title">WaterBench</div><div class="hs-sub">Water Resources Intelligence</div></div><div class="hs-version">V5.9.6 experimental</div></div>""", unsafe_allow_html=True)
 with st.sidebar:
  st.header('Analysis settings')
  with st.expander('About WaterBench', expanded=False):
@@ -161,7 +161,20 @@ def live_status(activity, done=None, total=None, detail=''):
 
 map_slot=st.empty()
 
-def draw_map(lake, ids=(), lines=None, points=None, shores=None, estimates=None, references=None, rejected_lines=(), selected=(), map_suffix="", focus_id=None, unresolved=(), records=None, actions=False):
+@st.cache_data(max_entries=64, show_spinner=False)
+def watershed_shapefile(geom, attributes, epsg):
+ import tempfile, zipfile, io
+ from pathlib import Path
+ frame=gpd.GeoDataFrame([attributes],geometry=[shape(geom)],crs=4326).to_crs(epsg)
+ with tempfile.TemporaryDirectory() as tmp:
+  path=Path(tmp)/attributes['ws_id']
+  frame.to_file(path.with_suffix('.shp'),driver='ESRI Shapefile',engine='pyogrio',encoding='UTF-8')
+  out=io.BytesIO()
+  with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as archive:
+   for f in sorted(Path(tmp).iterdir()): archive.write(f,f.name)
+  return out.getvalue()
+
+def draw_map(lake, ids=(), lines=None, points=None, shores=None, estimates=None, references=None, rejected_lines=(), selected=(), map_suffix="", focus_id=None, unresolved=(), records=None, actions=False, lake_name="Unnamed waterbody"):
  m=make_map()
  lake_key=lake.wkb_hex
  # Browser-side map navigation must not trigger a Streamlit rerun.
@@ -183,6 +196,7 @@ def draw_map(lake, ids=(), lines=None, points=None, shores=None, estimates=None,
  uncertain=folium.FeatureGroup(name='Unverified tributaries',show=True).add_to(m)
  below=folium.FeatureGroup(name='Below-threshold tributaries',show=True).add_to(m)
  links=[]
+ links_polygon=[]
  records=records or {}
  ids=set(ids)
  unresolved=set(unresolved)
@@ -203,7 +217,22 @@ def draw_map(lake, ids=(), lines=None, points=None, shores=None, estimates=None,
    folium.Marker([shore.y,shore.x],icon=folium.DivIcon(html=f'<div style="white-space:nowrap;font-size:11px;color:#713f12;pointer-events:none">WS-{i}: {estimates[i]:.1f} km²</div>'),interactive=False).add_to(labels)
  for r in selected:
   i=r['id']; geom=st.session_state.basins[i][0]; q=Point(*st.session_state.snaps[i]) if i in st.session_state.snaps else points[i-1]
-  folium.GeoJson(geom,tooltip=f"WS-{i}: {r['area_km2']:.2f} km²",style_function=lambda f,flag=r.get('flagged',False):{'color':'#e58a16' if flag else 'green','fillOpacity':.18,'dashArray':'7 5' if flag else None}).add_to(polygons)
+  polygon=folium.GeoJson(geom,tooltip=f"WS-{i}: {r['area_km2']:.2f} km²",style_function=lambda f,flag=r.get('flagged',False):{'color':'#e58a16' if flag else 'green','fillOpacity':.18,'dashArray':'7 5' if flag else None}).add_to(polygons)
+  if actions:
+   import base64, html, re
+   inlet=shores[i-1]
+   zone=max(1,min(60,int((inlet.x+180)//6)+1))
+   epsg=26900+zone
+   filename=re.sub(r'[^A-Za-z0-9_-]+','_',lake_name).strip('_') or 'Lake'
+   filename+=f'_WS-{i}.zip'
+   attrs=dict(ws_id=f'WS-{i}',lake_name=lake_name,area_km2=float(r['area_km2']),inlet_lat=float(inlet.y),inlet_lon=float(inlet.x),source=str(r.get('source','OWIT')),status='Review required' if r.get('flagged') else 'No geometric flags',review=str(r.get('review','')))
+   info=f'<b>WS-{i} — Watershed</b><br>Drainage area: {r["area_km2"]:.2f} km²<br>Source: {html.escape(attrs["source"])}<br>Status: {attrs["status"]}<br>CRS: NAD83 / UTM zone {zone}N'
+   try:
+    encoded=base64.b64encode(watershed_shapefile(geom,attrs,epsg)).decode('ascii')
+    info+=f'<br><a download="{filename}" href="data:application/zip;base64,{encoded}" style="display:block;margin-top:8px;padding:6px 10px;background:#087e91;color:white;border-radius:4px;text-align:center">Download shapefile</a>'
+   except Exception as exc:
+    info+='<br>Shapefile export unavailable: '+html.escape(str(exc))
+   links_polygon.append(dict(layer=polygon.get_name(),info=info,id=i))
   folium.CircleMarker([q.y,q.x],radius=4,color='green',tooltip=f'OWIT WS-{i}').add_to(snaps)
   label=shape(geom).representative_point()
   folium.Marker([label.y,label.x],icon=folium.DivIcon(html=f'<div style="white-space:nowrap;font-size:12px;font-weight:bold;color:#14532d">WS-{i}: {r["area_km2"]:.2f} km²</div>')).add_to(wslabels)
@@ -213,7 +242,7 @@ def draw_map(lake, ids=(), lines=None, points=None, shores=None, estimates=None,
  # Register linked line/marker selection after all Leaflet layers are created.
  interaction=MacroElement()
  interaction._template=Template("""{% macro script(this, kwargs) %}
- (function(map, items, focus, actions) {
+ (function(map, items, focus, actions, basins) {
    let active=null;
    function select(item, point) {
      if(active) { active.line.setStyle(active.style); active.marker.setRadius(5); }
@@ -234,14 +263,25 @@ def draw_map(lake, ids=(), lines=None, points=None, shores=None, estimates=None,
      }
      L.popup({autoPan:false}).setLatLng(point || item.marker.getLatLng()).setContent(content).openOn(map);
    }
+   basins.forEach(function(basin) {
+     basin.layer.on('click',function(e){
+       const content=document.createElement('div'); content.innerHTML=basin.info;
+       const button=document.createElement('button'); button.type='button'; button.textContent='Hide watershed';
+       button.style.cssText='display:block;margin-top:8px;padding:6px 10px;cursor:pointer';
+       button.onclick=function(ev){ev.stopPropagation();button.disabled=true;const c=map.getCenter();window.parent.postMessage({isStreamlitMessage:true,type:'streamlit:setComponentValue',dataType:'json',value:{wb_action:'hide',wb_id:basin.id,wb_nonce:Date.now().toString()+Math.random().toString(),wb_view:{center:[c.lat,c.lng],zoom:map.getZoom()}}},'*');};
+       content.appendChild(button);
+       L.popup({autoPan:false}).setLatLng(e.latlng).setContent(content).openOn(map);
+     });
+   });
    items.forEach(function(item) {
      item.line.on('click',function(e){select(item,e.latlng);});
      item.marker.on('click',function(e){select(item,e.latlng);});
      if(item.id===focus) select(item);
    });
- })( {{this._parent.get_name()}}, [{{this.items}}], {{this.focus}}, {{this.actions}} );
+ })( {{this._parent.get_name()}}, [{{this.items}}], {{this.focus}}, {{this.actions}}, [{{this.basins}}] );
  {% endmacro %}""")
  interaction.items=','.join('{line:'+x['line']+',marker:'+x['marker']+',info:'+json.dumps(x['info'])+',style:'+json.dumps(x['style'])+',id:'+str(x['id'])+',shown:'+json.dumps(x['shown'])+'}' for x in links)
+ interaction.basins=','.join('{layer:'+x['layer']+',info:'+json.dumps(x['info']).replace("<", "\\u003c")+',id:'+str(x['id'])+'}' for x in links_polygon)
  interaction.focus=json.dumps(focus_id)
  interaction.actions=json.dumps(actions)
  interaction.add_to(m)
@@ -459,7 +499,7 @@ try:
   st.download_button('Download candidate outlets CSV',pd.DataFrame(inventory).to_csv(index=False),'candidate_outlets.csv')
   for label,geoms,filename in [('Outlet points',dict(enumerate(shores,1)),'candidate_outlets.geojson'),('Streamlines',lines,'streamlines.geojson')]:
    st.download_button('Download '+label+' GeoJSON',json.dumps(dict(type='FeatureCollection',features=[dict(type='Feature',geometry=mapping(geoms[i]),properties=public(cache[i])) for i in ids])),filename)
- event=draw_map(lake,ids,lines,points,shores,estimates,selected=selected,focus_id=focus_id,map_suffix=f'_focus_{focus_id}',unresolved=unresolved,records=cache,actions=True)
+ event=draw_map(lake,ids,lines,points,shores,estimates,selected=selected,focus_id=focus_id,map_suffix=f'_focus_{focus_id}',unresolved=unresolved,records=cache,actions=True,lake_name=lake_label(idx).rsplit(" — ",1)[0])
  if isinstance(event,dict) and event.get('wb_nonce') and event['wb_nonce']!=st.session_state.get('popup_nonce'):
   st.session_state.popup_nonce=event['wb_nonce']
   i=event.get('wb_id'); action=event.get('wb_action')
