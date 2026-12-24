@@ -100,7 +100,7 @@ st.markdown("""
 .hs-version {margin-left:auto;font-size:12px;color:#C2DCE5;}
 </style>
 """, unsafe_allow_html=True)
-st.markdown("""<div class="hs-header"><svg width="30" height="30" viewBox="0 0 40 40" fill="none" aria-hidden="true"><path d="M3 13 Q10 5 20 13 T37 13 M3 21 Q10 13 20 21 T37 21 M3 29 Q10 21 20 29 T37 29" stroke="#80D5E3" stroke-width="3" stroke-linecap="round"/></svg><div><div class="hs-title">WaterBench</div><div class="hs-sub">Water Resources Intelligence</div></div><div class="hs-version">V5.9.6 experimental</div></div>""", unsafe_allow_html=True)
+st.markdown("""<div class="hs-header"><svg width="30" height="30" viewBox="0 0 40 40" fill="none" aria-hidden="true"><path d="M3 13 Q10 5 20 13 T37 13 M3 21 Q10 13 20 21 T37 21 M3 29 Q10 21 20 29 T37 29" stroke="#80D5E3" stroke-width="3" stroke-linecap="round"/></svg><div><div class="hs-title">WaterBench</div><div class="hs-sub">Water Resources Intelligence</div></div><div class="hs-version">V5.9.8 experimental</div></div>""", unsafe_allow_html=True)
 with st.sidebar:
  st.header('Analysis settings')
  with st.expander('About WaterBench', expanded=False):
@@ -233,17 +233,27 @@ def draw_map(lake, ids=(), lines=None, points=None, shores=None, estimates=None,
    except Exception as exc:
     info+='<br>Shapefile export unavailable: '+html.escape(str(exc))
    links_polygon.append(dict(layer=polygon.get_name(),info=info,id=i))
-  folium.CircleMarker([q.y,q.x],radius=4,color='green',tooltip=f'OWIT WS-{i}').add_to(snaps)
+  snap_marker=folium.CircleMarker([q.y,q.x],radius=4,color='green',tooltip=f'OWIT WS-{i}').add_to(snaps)
   label=shape(geom).representative_point()
-  folium.Marker([label.y,label.x],icon=folium.DivIcon(html=f'<div style="white-space:nowrap;font-size:12px;font-weight:bold;color:#14532d">WS-{i}: {r["area_km2"]:.2f} km²</div>')).add_to(wslabels)
- if focus_id in ids:
+  ws_label=folium.Marker([label.y,label.x],icon=folium.DivIcon(html=f'<div style="white-space:nowrap;font-size:12px;font-weight:bold;color:#14532d">WS-{i}: {r["area_km2"]:.2f} km²</div>')).add_to(wslabels)
+  if actions: links_polygon[-1].update(snap=snap_marker.get_name(),label=ws_label.get_name())
+ if focus_id in ids and not view:
   p=shores[focus_id-1]
   m.fit_bounds([[p.y,p.x],[p.y,p.x]],max_zoom=14)
  # Register linked line/marker selection after all Leaflet layers are created.
  interaction=MacroElement()
  interaction._template=Template("""{% macro script(this, kwargs) %}
- (function(map, items, focus, actions, basins) {
+ (function(map, items, focus, actions, basins, polygonGroup, snapGroup, labelGroup) {
    let active=null;
+   const byId=new Map(basins.map(b=>[b.id,b]));
+   function visibility(basin, visible) {
+     for(const [group,layer] of [[polygonGroup,basin.layer],[snapGroup,basin.snap],[labelGroup,basin.label]]) {
+       if(visible) group.addLayer(layer); else group.removeLayer(layer);
+     }
+     basin.visible=visible;
+     map.closePopup();
+   }
+   basins.forEach(b=>b.visible=true);
    function select(item, point) {
      if(active) { active.line.setStyle(active.style); active.marker.setRadius(5); }
      active=item;
@@ -252,12 +262,15 @@ def draw_map(lake, ids=(), lines=None, points=None, shores=None, estimates=None,
      content.innerHTML=item.info;
      if(actions) {
        const button=document.createElement('button');
-       button.type='button'; button.textContent=item.shown?'Hide watershed':'Delineate watershed';
+       const basin=byId.get(item.id);
+       button.type='button'; button.textContent=basin?(basin.visible?'Hide watershed':'Show watershed'):'Delineate watershed';
        button.style.cssText='display:block;margin-top:8px;padding:6px 10px;background:#087e91;color:white;border:0;border-radius:4px;cursor:pointer';
        button.onclick=function(e){
-         e.stopPropagation(); button.disabled=true; button.textContent=item.shown?'Hiding…':'Delineating…';
+         e.stopPropagation();
+         if(basin) {visibility(basin,!basin.visible); return;}
+         button.disabled=true; button.textContent='Delineating…';
          const c=map.getCenter();
-         window.parent.postMessage({isStreamlitMessage:true,type:'streamlit:setComponentValue',dataType:'json',value:{wb_action:item.shown?'hide':'delineate',wb_id:item.id,wb_nonce:Date.now().toString()+Math.random().toString(),wb_view:{center:[c.lat,c.lng],zoom:map.getZoom()}}},'*');
+         window.parent.postMessage({isStreamlitMessage:true,type:'streamlit:setComponentValue',dataType:'json',value:{wb_action:'delineate',wb_id:item.id,wb_nonce:Date.now().toString()+Math.random().toString(),wb_view:{center:[c.lat,c.lng],zoom:map.getZoom()}}},'*');
        };
        content.appendChild(button);
      }
@@ -266,9 +279,11 @@ def draw_map(lake, ids=(), lines=None, points=None, shores=None, estimates=None,
    basins.forEach(function(basin) {
      basin.layer.on('click',function(e){
        const content=document.createElement('div'); content.innerHTML=basin.info;
+       const download=content.querySelector('a[download]');
+       if(download) download.addEventListener('click',function(ev){ev.preventDefault();ev.stopPropagation();const a=document.createElement('a');a.href=download.href;a.download=download.download;document.body.appendChild(a);a.click();a.remove();});
        const button=document.createElement('button'); button.type='button'; button.textContent='Hide watershed';
        button.style.cssText='display:block;margin-top:8px;padding:6px 10px;cursor:pointer';
-       button.onclick=function(ev){ev.stopPropagation();button.disabled=true;const c=map.getCenter();window.parent.postMessage({isStreamlitMessage:true,type:'streamlit:setComponentValue',dataType:'json',value:{wb_action:'hide',wb_id:basin.id,wb_nonce:Date.now().toString()+Math.random().toString(),wb_view:{center:[c.lat,c.lng],zoom:map.getZoom()}}},'*');};
+       button.onclick=function(ev){ev.stopPropagation();visibility(basin,false);};
        content.appendChild(button);
        L.popup({autoPan:false}).setLatLng(e.latlng).setContent(content).openOn(map);
      });
@@ -278,11 +293,14 @@ def draw_map(lake, ids=(), lines=None, points=None, shores=None, estimates=None,
      item.marker.on('click',function(e){select(item,e.latlng);});
      if(item.id===focus) select(item);
    });
- })( {{this._parent.get_name()}}, [{{this.items}}], {{this.focus}}, {{this.actions}}, [{{this.basins}}] );
+ })( {{this._parent.get_name()}}, [{{this.items}}], {{this.focus}}, {{this.actions}}, [{{this.basins}}], {{this.polygon_group}}, {{this.snap_group}}, {{this.label_group}} );
  {% endmacro %}""")
  interaction.items=','.join('{line:'+x['line']+',marker:'+x['marker']+',info:'+json.dumps(x['info'])+',style:'+json.dumps(x['style'])+',id:'+str(x['id'])+',shown:'+json.dumps(x['shown'])+'}' for x in links)
- interaction.basins=','.join('{layer:'+x['layer']+',info:'+json.dumps(x['info']).replace("<", "\\u003c")+',id:'+str(x['id'])+'}' for x in links_polygon)
- interaction.focus=json.dumps(focus_id)
+ interaction.basins=','.join('{layer:'+x['layer']+',snap:'+x['snap']+',label:'+x['label']+',info:'+json.dumps(x['info']).replace("<", "\\u003c")+',id:'+str(x['id'])+'}' for x in links_polygon)
+ interaction.polygon_group=polygons.get_name()
+ interaction.snap_group=snaps.get_name()
+ interaction.label_group=wslabels.get_name()
+ interaction.focus=json.dumps(st.session_state.get("popup_focus",focus_id) if actions else focus_id)
  interaction.actions=json.dumps(actions)
  interaction.add_to(m)
  folium.LayerControl(collapsed=True).add_to(m)
@@ -320,6 +338,7 @@ try:
   st.session_state.ontario_key=key
   st.session_state.pop("popup_map_view",None)
   st.session_state.pop("popup_nonce",None)
+  st.session_state.pop('popup_focus',None)
   st.session_state.candidates=None
   st.session_state.screened_owit={}
   st.session_state.errors={}
@@ -460,8 +479,9 @@ try:
   try:
    if 'geometry' not in cache.get(i,{}):
     from owit import cached_delineate
-    with st.spinner(f'Delineating WS-{i}'):
-     g,snap=cached_delineate(points[i-1],f'WS-{i}')
+    live_status(f"Delineating WS-{i}",0,3,"Stage 1 of 3 — requesting OWIT boundary (stage progress, not OWIT progress)")
+    g,snap=cached_delineate(points[i-1],f'WS-{i}')
+    live_status(f"Delineating WS-{i}",1,3,"Stage 2 of 3 — checking geometry")
     snap_m=gpd.GeoSeries([snap],crs=4326).to_crs(crs).iloc[0]
     shift=snap_m.distance(rows[i-1]['pour']); overlap=area(g.intersection(lake)); actual=area(g)
     flags=[]
@@ -471,16 +491,20 @@ try:
     record=cache.setdefault(i,dict(id=i))
     if record.get('source')=='OIH': record['oih_area_km2']=record['area_km2']
     record.update(source='OWIT',area_km2=actual,lake_overlap_km2=overlap,snap_distance_m=shift,review='; '.join(flags) or 'Direction unverified',flagged=bool(flags),geometry=mapping(g),snap=(snap.x,snap.y))
+   live_status(f'Delineating WS-{i}',2,3,'Stage 3 of 3 — preparing map boundary')
    errors.pop(i,None)
    st.session_state.basins[i]=(cache[i]['geometry'],'OWIT');st.session_state.snaps[i]=cache[i]['snap']
    if cache[i]['flagged']: st.session_state['popup_notice']=f'WS-{i}: delineated boundary requires review — {cache[i]["review"]}'
+   progress_slot.success(f'WS-{i} — 100% complete')
   except Exception as exc:
+   progress_slot.empty()
    st.session_state['popup_notice']=f'WS-{i}: delineation failed — {exc}'
  if st.sidebar.button('Display selected watersheds',disabled=not chosen,type='primary',use_container_width=True):
   for i in chosen: display_watershed(i)
   estimates={i:r['area_km2'] for i,r in cache.items()}
   unresolved=unresolved_ids()
   ids=sorted(i for i,r in cache.items() if r['area_km2']>=threshold and i not in unresolved)
+ if st.session_state.get('map_completion'): progress_slot.success(st.session_state.pop('map_completion'))
  if st.session_state.get('popup_notice'): st.warning(st.session_state.pop('popup_notice'))
  completed=sorted(st.session_state.basins)
  if completed:
@@ -505,9 +529,13 @@ try:
   i=event.get('wb_id'); action=event.get('wb_action')
   if type(i) is int and i in lines and action in ('hide','delineate'):
    st.session_state.popup_map_view=event.get('wb_view')
+   st.session_state.popup_focus=i
    if action=='hide':
     st.session_state.basins.pop(i,None);st.session_state.snaps.pop(i,None)
-   else: display_watershed(i)
+    st.session_state['map_completion']=f'WS-{i} hidden'
+   else:
+    display_watershed(i)
+    if i in st.session_state.basins: st.session_state['map_completion']=f'WS-{i} — 100% complete'
    st.rerun()
  with st.expander('Watershed results and downloads'):
   st.metric('Displayed watersheds',len(selected));st.dataframe(pd.DataFrame(selected))
